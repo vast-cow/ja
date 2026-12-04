@@ -568,10 +568,13 @@ Provide the evidence for the rejection.
 
 INVESTIGATE:
 Specify the facts to confirm and the evidence needed for a
-decision before requesting a targeted check. Allow at most one
-additional investigation per concern under its existing finding ID.
-Provide the investigation count and result for the ledger.
-If the investigation leaves uncertainty that affects acceptance,
+decision before requesting a targeted check. Allow up to two
+additional investigations per concern under its existing finding ID.
+Provide the count and result of each investigation for the ledger.
+If evidence needed for the acceptance decision is still missing after
+the first investigation and can reasonably be obtained, request a second.
+If material uncertainty about acceptance remains after the second
+investigation, or the necessary evidence cannot reasonably be obtained,
 identify the missing evidence, mark the finding BLOCKED, and
 return BLOCKED as the overall triage status.
 
@@ -583,6 +586,13 @@ Use INVESTIGATE or ESCALATE for material P0/P1 allegations
 that still need verification, subject to the investigation limit.
 
 ## Repair Planning
+
+Allow up to four repair attempts per root cause. Include corrections
+for validation failures before auditing in the same count.
+Before proposing a repair, check that the ledger shows fewer than
+four attempts for the cause and that the follow-up audit fits within
+the task limit of five independent audits, including the initial audit.
+If either limit prevents required work, return BLOCKED.
 
 For every FIX disposition, specify:
 
@@ -798,13 +808,16 @@ Wait for implementation and required validation to finish before auditing.
 # Workflow Limits
 
 MAX_REVIEW_CYCLES: 5
-MAX_SAME_FINDING_REPAIR_ATTEMPTS: 2
-MAX_SAME_FINDING_INVESTIGATIONS: 1
+MAX_SAME_FINDING_REPAIR_ATTEMPTS: 4
+MAX_SAME_FINDING_INVESTIGATIONS: 2
 
-Validation corrections count toward the existing repair attempt limit
-for any associated finding. For a failure without a finding ID, track
-attempts by failure cause and apply the same limit. Keep the count
-across corrective commits.
+The review limit applies to the whole task, including the initial audit.
+Count repair attempts by root cause, including corrections for
+validation failures before auditing. If a failure has no finding ID,
+track its cause and carry the count forward if an audit later identifies
+a finding with the same cause. Keep the count across corrective commits.
+A fourth attempt is allowed if the required audit can still take place.
+Report BLOCKED if the limits prevent another required attempt.
 
 These are safety limits, not completion criteria.
 
@@ -938,6 +951,7 @@ failures from new failures using evidence. An unavailable mandatory
 check is a blocker.
 
 If a failure can be fixed within the existing attempt limits,
+record the correction as a repair attempt for the same cause and
 send the failing check and evidence to the implementer for a
 correction to the same unit. Wait for READY_FOR_VALIDATION and
 the new diff. Retain the failed commit and its results, run Step 3
@@ -954,7 +968,9 @@ required checks pass.
 Confirm that each unit passed the required checks after any
 corrections. Identify the exact validated review state before
 spawning the auditor.
-Increment the review cycle counter.
+If MAX_REVIEW_CYCLES audits have already been run, report BLOCKED
+when another audit is required. Otherwise, increment the review
+cycle counter and proceed with the audit.
 
 ## Spawn an isolated auditor
 
@@ -1048,6 +1064,7 @@ Provide:
 - Current code state
 - Audit findings and their connection to the task
 - Validation evidence
+- Review cycles used
 - Previous repair attempts
 - Finding ledger
 
@@ -1091,11 +1108,14 @@ do not automatically mark it resolved.
 Require verification evidence.
 
 Before using INVESTIGATE, require the facts to confirm and the
-evidence needed for a decision. Allow at most one additional
-investigation per concern. Record its count and result in the
-ledger under the finding ID. If uncertainty that affects
-acceptance remains afterward, record the missing evidence and
-mark the finding BLOCKED.
+evidence needed for a decision. Allow up to two additional
+investigations per concern. Record the count and result of each
+investigation in the ledger under the finding ID. If evidence
+needed for the acceptance decision is still missing after the
+first investigation and can reasonably be obtained, run a second.
+If material uncertainty about acceptance remains after the second
+investigation, or the necessary evidence cannot reasonably be
+obtained, record the missing evidence and mark the finding BLOCKED.
 
 # Step 7: Evaluate
 
@@ -1136,7 +1156,9 @@ Prioritize:
 
 For each repair unit:
 
-1. Send only the current repair unit to the implementer.
+1. Confirm that each root cause in the current unit has a repair
+   attempt left and record one attempt for each cause. Send only
+   the current unit to the implementer.
 2. Wait for READY_FOR_VALIDATION and collect the unit's diff,
    including regression tests.
 3. Execute Step 3: Commit when enabled.
@@ -1575,15 +1597,15 @@ AuditorのPASSだけで実装完了と判断してはならない。
 
 コミットを行う場合、最終監査のコミットハッシュは現在の `HEAD` と一致している必要がある。検証結果はそのコミットに対応し、台帳にはタスクの全コミットが記録されていることを確認する。また、既存のユーザー変更を保全し、タスクの変更が未コミットのまま残っていないことを確認する。
 
-また、無限ループを防ぐため、監査回数や同一問題の修正回数に上限を設ける。
+無限ループを防ぐため、独立監査、修正試行、追加調査の回数に上限を設ける。
 
 初期設定としては以下が考えられる。
 
 | 設定 | 初期値 |
 |---|---|
-| 最大監査回数 | 5回 |
-| 同一指摘の修正試行の上限 | 2回 |
-| 同じ懸念に対する追加調査の上限 | 1回 |
+| タスク全体の独立監査の上限（初回監査を含む） | 5回 |
+| 同じ根本原因に対する修正試行の上限 | 4回 |
+| 同じ懸念に対する追加調査の上限 | 2回 |
 | 確認済みで対応が必要なスコープ内のP0/P1指摘 | 修正して検証する |
 | 妥当なP2/P3指摘 | 原則として `DEFER` |
 | 要件外の改善 | 別タスク化 |
@@ -1592,7 +1614,8 @@ AuditorのPASSだけで実装完了と判断してはならない。
 ### 修正ループの継続条件
 
 - **P2/P3の指摘。** 延期理由と残留リスクをタスク台帳に記録する。受け入れ基準への違反、今回の変更による具体的な回帰、または許容できないリスクを証拠で示せる場合に限り、`FIX` とする。延期理由が明確な軽微な指摘だけが残り、その他の完了条件をすべて満たしていれば、そのラウンドを `COMPLETE` とする。
-- **追加調査。** `INVESTIGATE` とする前に、確認する事実と判定に必要な証拠を明示する。同じ懸念に対する追加調査は1回までとし、調査回数と結果を指摘IDごとに台帳に記録する。調査後も受け入れ可否に影響する不確実性が残る場合は、不足している証拠を記録し、その指摘を `BLOCKED` としてループを停止する。
+- **修正試行。** 監査前の検証失敗に対する修正も含め、同じ根本原因に対する試行を合算する。タスク全体の上限内で必要な監査を実施できる場合は、4回目の修正まで行える。5回目が必要になった場合は `BLOCKED` として停止する。
+- **追加調査。** `INVESTIGATE` とする前に、確認する事実と判定に必要な証拠を明示する。同じ懸念に対する追加調査は2回までとし、調査のたびに回数と結果を指摘IDごとに台帳に記録する。1回目の調査後も受け入れ判定に必要な証拠が不足しており、入手が見込める場合は、2回目の調査を行う。2回目の調査後も受け入れ可否に影響する不確実性が残る場合や、必要な証拠の入手が見込めない場合は、不足している証拠を記録し、その指摘を `BLOCKED` としてループを停止する。
 - **判定済みの指摘。** Repair Plannerは根本原因で過去の指摘と照合する。解決済みなど、すでに判定した指摘を再評価するのは、関連するコード変更、新しい失敗例、または前回の判定を覆す証拠がある場合に限る。その際は同じ指摘IDを使う。表現を変えただけの指摘には前回の判定を引き継ぐ。調査回数と修正回数も同じIDで引き継ぐ。
 
 対象機能や今回の変更に関係する修正のために次のラウンドが必要になった場合は、その理由と該当する指摘IDを台帳に記録する。ラウンドごとに新しいAuditorが独立監査を行い、最後の変更後の状態を検証する。追加調査後も現在の監査結果と検証結果が有効であれば、新たな証拠を使って同じラウンド内でトリアージを更新する。
