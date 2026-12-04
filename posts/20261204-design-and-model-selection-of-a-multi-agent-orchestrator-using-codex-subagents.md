@@ -1,4 +1,8 @@
-# Codex Subagentsを活用したマルチエージェントOrchestratorの設計とモデル選定
+---
+title: "Codex Subagentsを活用したマルチエージェントOrchestratorの設計とモデル選定"
+description: "4つの独立したエージェント（Orchestrator、Implementer、Auditor、Repair Planner）に役割を分割し、生成と評価を分離する検証駆動型の実装ワークフローを提案する。"
+pubDatetime: 2026-12-04T12:09:00+09:00
+---
 
 ## 1. 概要
 
