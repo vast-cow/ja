@@ -46,9 +46,15 @@ git tag-bump a1b2c3d
 ```ini
 [alias]
     tag-bump = "!f() { \
+        target=${1:-HEAD}; \
+        if git tag --points-at \"$target\" | \
+            grep -Eq '^v[0-9]+\\.[0-9]+\\.[0-9]+$'; then \
+            echo 'Skip: version tag already exists'; \
+            return 0; \
+        fi; \
         tag=$(git tag -l \"v*.*.*\" --sort=-version:refname | \
             awk -F. '/^v[0-9]+\\.[0-9]+\\.[0-9]+$/ {print $1 \".\" $2 \".\" ($3+1); exit}'); \
-        git tag \"${tag:-v0.0.1}\" \"${1:-HEAD}\"; \
+        git tag \"${tag:-v0.0.1}\" \"$target\"; \
     }; f"
 ```
 
