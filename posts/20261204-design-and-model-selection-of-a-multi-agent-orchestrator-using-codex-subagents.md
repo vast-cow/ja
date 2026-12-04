@@ -28,26 +28,24 @@ CodexのSkillsとSubagentsを活用すれば、外部Orchestratorや独自のエ
 
 システムを以下の4つのエージェントで構成する。
 
-| エージェント | 責務 |
-|---|---|
-| Orchestrator | 全体の進行管理・終了判定 |
-| Implementer | コードの実装・修正 |
-| Auditor | 実装結果の独立監査 |
-| Repair Planner | 監査指摘の評価・修正方針の策定 |
+| エージェント | 責務 | コード変更 | ステージング・コミット |
+|---|---|:---:|:---:|
+| Orchestrator | 進行管理、検証結果の確認、コミット管理、完了判定 | 不可 | 許可がある場合のみ |
+| Implementer | 割り当てられた変更の実装と検証 | 可 | 不可 |
+| Auditor | タスクの累積差分の独立監査 | 不可 | 不可 |
+| Repair Planner | 監査指摘のトリアージと論理的な修正単位の設計 | 不可 | 不可 |
 
-Orchestratorを親スレッドとし、残りの3つをCodexのSubagentとして起動する。
+Orchestratorを親スレッドとし、残りの3つをCodexのSubagentとして起動する。ステージングとコミットはOrchestratorに集約し、Implementerは自身の変更をコミットできる状態かどうかの判定を行わない。
 
 ### 処理フロー
 
-1. ユーザーがOrchestratorに実装指示を与える。
-2. OrchestratorがImplementerを起動する。
-3. Implementerがコードを実装する。
-4. テスト・ビルドなどの品質検証を実行する。
-5. Auditorが実装結果を独立監査する。
-6. 問題があればRepair Plannerが指摘の妥当性と修正方法を検討する。
-7. Implementerが修正する。
-8. 品質検証と独立監査を再実行する。
-9. 完了条件を満たすまで反復する。
+1. Orchestratorが呼び出し元のGitの状態を記録し、ローカルコミットの許可を確認する。実装前に、タスクで使用する作業ツリーの開始時点のコミットを `BASE_SHA` として記録する。
+2. Implementerが機能を実装し、必須の品質検証を実行する。
+3. Orchestratorが検証の合格を確認し、許可があれば初回実装をコミットする。
+4. 新しいAuditorが、指定されたコミットまでのタスクの累積差分を監査する。コミットを行わない場合は、検証済みの作業ツリーを監査する。
+5. 指摘があればRepair Plannerがトリアージする。Orchestratorは完了条件を確認し、追加の修正が必要な場合は実行順を含む修正計画を受け取る。
+6. Implementerが承認済みの修正単位を1件ずつ実装する。Orchestratorは単位ごとに検証結果を確認し、許可があればコミットする。
+7. 一連の修正が終わった時点で、新しいAuditorが累積差分を監査する。完了条件をすべて満たせば `COMPLETE`、解消できない障害や続行できない上限があれば `BLOCKED` とする。
 
 この構成は、生成と評価を分離するEvaluator-Optimizer Pattern（評価・最適化パターン）を拡張したものである。
 
@@ -90,7 +88,8 @@ Orchestratorはシステム全体の進行管理を担当する。
 - Subagentの起動
 - エージェント間の情報伝達
 - 監査回数の管理
-- 品質検証の実行
+- 品質検証結果の確認
+- 許可に基づく、検証済みの変更のステージングとコミット
 - 終了条件の確認
 - ユーザーへの結果報告
 
@@ -113,7 +112,7 @@ Implementerはコードの実装と修正を担当する。
 - バグ修正
 - テストコードの追加
 - ビルドエラーの解消
-- Repair Plannerが策定した修正計画の実行
+- 割り当てられた修正単位ごとの実装と検証
 
 Implementerはコードの読み書きやツール実行を頻繁に行うため、システム全体のトークン消費量に占める割合が大きくなりやすい。
 
@@ -123,7 +122,7 @@ Implementerはコードの読み書きやツール実行を頻繁に行うため
 
 ### 3.3. Auditor：GPT-6.2 Astra / xhigh
 
-Auditorは実装結果を独立した視点から監査する。
+Auditorは検証済みのリビジョンを対象に、タスクの累積差分を独立して監査する。
 
 今回の構成では、特に推論能力を重視するエージェントである。
 
@@ -155,13 +154,13 @@ Repair Plannerは、Auditorが発見した問題について修正の必要性�
 
 | 判定 | 意味 |
 |---|---|
-| ACCEPT | 指摘が妥当であり修正が必要 |
+| FIX | 指摘が妥当であり修正が必要 |
 | REJECT | 指摘が誤っている、または根拠が不足 |
 | DEFER | 妥当だが今回の実装範囲外 |
 | INVESTIGATE | 追加検証が必要 |
 | ESCALATE | ユーザーの判断が必要 |
 
-採用した指摘については、根本原因、修正対象、具体的な修正方法、副作用、必要なテストを検討する。
+`FIX` と判定した指摘については、根本原因、修正対象、副作用、必要なテストを特定する。修正は、個別に検証できるコミット単位にまとめる。
 
 Repair Plannerの能力が不足すると、正しい監査指摘を誤って却下したり、表面的な修正を提案したりする可能性がある。
 
@@ -302,13 +301,23 @@ to obtain passing results.
 
 ## Remediate
 
-- Follow the approved repair plan.
+- Follow the assigned repair unit and its validation requirements.
 - Prioritize P0/P1 and acceptance violations.
 - Address root causes rather than symptoms.
 - Apply the smallest effective fixes.
 - Verify each fix and check for regressions.
 - Report disagreements with evidence before deviating
   from the approved plan.
+
+## Atomic Changes
+
+- Implement only one assigned logical change at a time.
+- Keep unrelated fixes in separate changes.
+- Include relevant regression tests in the same change.
+- Preserve changes from previous commits.
+- Stop after completing and validating the assigned change.
+- Report the exact files and changes intended for the next commit.
+- Suggest a concise commit message.
 
 ## Constraints
 
@@ -318,7 +327,8 @@ to obtain passing results.
 - Do not invoke the orchestration workflow yourself.
 - Do not perform the final independent audit.
 - Do not declare overall task completion.
-- Do not commit, push, or deploy without authorization.
+- Never stage, commit, amend, push, or deploy changes.
+- Leave all Git staging and commit operations to the orchestrator.
 - Stop modifying files before returning your report.
 
 ## Report
@@ -327,7 +337,10 @@ Return:
 
 STATUS: READY_FOR_REVIEW | BLOCKED
 
-- Implementation summary
+- Logical change summary
+- Addressed finding IDs
+- Intended commit scope
+- Suggested commit message
 - Changed files and decisions
 - Acceptance criteria coverage
 - Commands, exit codes, and validation results
@@ -363,6 +376,9 @@ not the implementer's confidence or justification.
 Inspect the full relevant diff against its base,
 including changed files, callers, dependencies,
 integrations, and affected existing behavior.
+
+When given BASE_SHA and HEAD_SHA, inspect the cumulative task
+diff and code at those revisions. Record HEAD_SHA in the report.
 
 Evaluate:
 
@@ -428,6 +444,7 @@ Clearly distinguish verified defects from hypotheses.
 ## Constraints
 
 - Do not modify source code or tests.
+- Never stage, commit, amend, push, or deploy changes.
 - Do not spawn other agents.
 - Do not invoke the orchestration workflow.
 - Do not assume that another agent's review is correct.
@@ -562,12 +579,33 @@ For every FIX disposition, specify:
 - Required tests
 - Verification and acceptance conditions
 
-Group fixes that share a root cause.
 Avoid speculative changes and unnecessary refactoring.
+
+## Repair Units
+
+Divide approved fixes into ordered, independently verifiable
+repair units. Each unit is one logical Git commit.
+
+For each repair unit, specify:
+
+- Repair unit ID
+- Associated finding IDs
+- Root cause
+- Target files and symbols
+- Required changes
+- Required regression tests
+- Validation requirements
+- Dependencies on other repair units
+- Suggested commit message
+
+Group findings sharing the same root cause. Keep interdependent
+changes together when splitting them would leave an invalid
+intermediate state. Give unrelated fixes separate units.
 
 ## Constraints
 
 - Do not modify source code or tests.
+- Never stage, commit, amend, push, or deploy changes.
 - Do not spawn other agents.
 - Do not invoke the orchestration workflow.
 - Do not weaken acceptance criteria.
@@ -586,8 +624,8 @@ For every finding:
 - Fix cost and risk
 - Residual risk
 
-REPAIR_PLAN:
-Ordered minimal remediation steps.
+REPAIR_UNITS:
+Ordered repair units with the fields listed above.
 
 INVESTIGATION_PLAN:
 Additional checks needed to resolve uncertainty.
@@ -602,6 +640,33 @@ SUMMARY:
 STATUS:
 REPAIR_REQUIRED | NO_REPAIR_REQUIRED | BLOCKED
 """
+```
+
+#### 修正単位の例
+
+リフレッシュトークンのローテーション機能に対する初回監査では、Repair Plannerは次のような修正単位を提示できる。指摘ID、ファイル名、コミットメッセージは例示であり、同じ根本原因を持つF001とF003を1つの修正単位にまとめている。
+
+```yaml
+repair_units:
+  - id: R001
+    findings: [F001, F003]
+    root_cause: Missing token invalidation
+    target: auth/refresh, rotate
+    change: Invalidate previously issued refresh tokens on rotation
+    regression_tests: [rotation invalidates previously issued tokens]
+    validation: [auth test suite]
+    dependencies: []
+    commit_message: "fix(auth): invalidate previously issued tokens"
+
+  - id: R002
+    findings: [F002]
+    root_cause: Incorrect expiration handling
+    target: auth/refresh, validate
+    change: Reject expired refresh tokens
+    regression_tests: [expired refresh token is rejected]
+    validation: [auth test suite]
+    dependencies: []
+    commit_message: "fix(auth): handle expired refresh tokens"
 ```
 
 ### 5.5. Orchestrator Skillの設定
@@ -637,7 +702,8 @@ The orchestrator owns:
 - Acceptance criteria
 - Agent lifecycle
 - Workflow state
-- Finding ledger
+- Task ledger and finding dispositions
+- Git staging and commits
 - Verification evidence
 - Completion decisions
 - User-facing reports
@@ -647,6 +713,30 @@ as a substitute for the assigned subagent.
 
 Read-only inspection and verification of evidence
 are permitted.
+
+# Git Commit Policy
+
+The orchestrator is the sole owner of Git staging and commits.
+
+When local commits are authorized:
+
+- Commit the initial implementation and each logical repair unit separately.
+- Commit only after the required validation passes.
+- Include relevant regression tests in the same commit as the change.
+- Use the project's commit message conventions.
+- Record each commit hash in the task ledger.
+- Preserve all previous commits.
+
+Never:
+
+- Commit unrelated user changes or stage the whole repository blindly.
+- Create empty commits.
+- Amend, squash, or rewrite commit history.
+- Force push.
+- Push or deploy without separate authorization.
+
+Treat each commit as a validated checkpoint. Independent review
+and the completion criteria govern final acceptance.
 
 # Agent Lifecycle
 
@@ -703,17 +793,43 @@ Identify:
 - Scope and constraints
 - Project instructions
 - Required executable checks
-- Relevant repository base revision
-- Existing staged, unstaged, and untracked changes
 
-Do not overwrite or discard existing user changes.
+## Initialize Git State
 
-Record the initial repository state.
-Distinguish user changes from task-generated changes.
+Before selecting a task checkout, record the invoking repository
+root, branch, HEAD, and existing staged, unstaged, and untracked
+changes.
+
+Prefer an authorized, clean task-specific branch or worktree
+when project policy permits it. Otherwise use the invoking checkout.
+Obtain explicit authorization before creating or switching branches,
+or creating a worktree.
+
+Before implementation, record the selected checkout:
+
+- Worktree path (TASK_WORKTREE) and branch
+- Initial HEAD commit (BASE_SHA), fixed for the entire task
+- Existing staged changes
+- Existing unstaged changes
+- Existing untracked files
+- Local commit authorization and its source
+
+Preserve existing user changes in both checkouts. Do not commit,
+stash, overwrite, or discard those changes. If task changes cannot
+be safely isolated, report BLOCKED.
+
+If local commits are neither authorized nor required, skip
+Step 3.5 and review the validated working-tree state. If commits
+are required and unavailable, report BLOCKED.
+
+## Task Ledger
 
 Maintain a concise task ledger containing:
 - Current iteration
 - Current code state
+- Invoking and selected checkout state, including the selected path and branch
+- BASE_SHA, current HEAD, and final reviewed SHA when applicable
+- Commit entries recorded in Step 3.5
 - Acceptance criteria status
 - Validation evidence
 - Finding IDs and dispositions
@@ -731,10 +847,11 @@ Provide:
 - Original user request
 - Acceptance criteria
 - Project scope and constraints
-- Initial repository state
+- Selected checkout path, branch, and initial state
 - Required checks
 
-Instruct the implementer to implement and validate.
+Assign the initial implementation as one logical change and ask
+the implementer to run the required validation.
 
 Wait until the implementer finishes.
 Collect the implementation and validation report.
@@ -768,8 +885,45 @@ implementation state.
 Request missing validation from the implementer.
 Avoid unnecessarily repeating valid checks.
 
+# Step 3.5: Commit Validated Changes
+
+When local commits are authorized and the task changed files:
+
+1. Confirm the implementer has stopped modifying files.
+2. Confirm that all mandatory checks passed for the candidate
+   commit, including any relevant untracked additions. If
+   unrelated changes affect the checks, validate an isolated
+   snapshot of the candidate tree without disturbing those changes.
+3. Confirm the current worktree path and branch match the selected
+   checkout. Confirm its HEAD matches the expected parent:
+   BASE_SHA for the first task commit, or the latest recorded
+   task commit for subsequent units. Inspect the exact task-owned
+   diff and confirm it represents one logical change.
+4. Stage only the intended task changes and inspect the staged
+   diff and exact commit candidate. Preserve existing staged
+   user changes and exclude them from the commit. If the commit
+   cannot be safely isolated, report BLOCKED.
+5. Commit using the project's message convention and run its
+   normal commit hooks.
+6. Record the commit hash, parent hash, message, changed files,
+   addressed finding IDs, validation evidence, and review cycle.
+7. Verify the commit contains only the intended changes and
+   preserves all existing user changes. Confirm the committed
+   content matches the validated state and that no unintended
+   task-owned changes remain uncommitted.
+
+If a commit hook changes task-owned content, recheck the scope
+and revalidate the resulting state before the next repair unit
+or independent review. Keep any already-created commit in the
+ledger and record its actual validation status.
+
+If committing or verifying the result fails, investigate and
+retry when safe. Report BLOCKED if the problem remains.
+Skip this step when there are no task changes to commit.
+
 # Step 4: Independent Review
 
+Identify the review revision below before spawning the auditor.
 Increment the review cycle counter.
 
 ## Spawn an isolated auditor
@@ -791,6 +945,27 @@ If parent history inheritance cannot be disabled,
 report the limitation and do not claim that
 an independent blind review was performed.
 
+## Review Revision
+
+Verify the selected worktree path and branch before reviewing.
+When local commits are enabled, confirm its HEAD matches the
+latest recorded task commit, or BASE_SHA if no commit was needed.
+Capture that revision as HEAD_SHA. Provide:
+
+- Selected worktree path and branch
+- Original task base commit (BASE_SHA)
+- Current committed revision (HEAD_SHA)
+- Full relevant diff from BASE_SHA to HEAD_SHA
+- Validation evidence for HEAD_SHA
+
+Review the cumulative task diff and inspect affected existing
+behavior, callers, dependencies, and integrations at HEAD_SHA.
+Record the exact reviewed commit hash.
+
+When reviewing without commits, record the exact validated
+working-tree state, including relevant untracked additions.
+Review the full task diff from the selected checkout's initial state.
+
 ## Review Input
 
 Provide only:
@@ -806,6 +981,7 @@ Do not provide:
 - Implementer's self-assessment
 - Previous audit findings or conclusions
 - Repair planner decisions
+- The task ledger or annotated repair history
 
 Require critical review of the full relevant diff,
 including callers and integrations.
@@ -895,7 +1071,8 @@ If all criteria are satisfied:
 - Proceed to Final Report with COMPLETE.
 
 If actionable issues require fixes:
-- Proceed to Remediate.
+- Obtain an ordered plan of approved repair units from the
+  repair_planner, then proceed to Remediate.
 
 If only investigation is required:
 - Delegate targeted investigation.
@@ -914,7 +1091,8 @@ If the review or repair limit is reached:
 
 # Step 7: Remediate
 
-Send the approved repair plan to the implementer.
+Execute approved repair units sequentially, respecting
+dependencies and keeping interdependent changes together.
 
 Prioritize:
 1. P0
@@ -922,29 +1100,32 @@ Prioritize:
 3. Acceptance violations and unacceptable risks
 4. Selected P2/P3 findings
 
-Require the smallest effective fixes.
-Verify root-cause remediation and regression tests.
+For each repair unit:
 
-Wait for implementation to finish.
+1. Send only the current repair unit to the implementer.
+2. Wait for the implementer to finish and collect the change
+   report, regression tests, and validation evidence.
+3. Execute Step 3: Validate.
+4. Execute Step 3.5: Commit Validated Changes when enabled.
+5. Record the changes, addressed finding IDs, repair attempts,
+   verification evidence, remaining issues, and commit hash
+   when available.
+6. Proceed to the next repair unit.
 
-Record:
-- Changes
-- Finding IDs addressed
-- Repair attempts
-- Verification evidence
-- Remaining issues
+Resolve validation failures before starting another repair unit.
+When commits are enabled, commit each validated unit before
+starting the next one.
 
-Return to Step 3: Validate.
+After all approved repair units are complete, return to Step 4
+for one independent review of the cumulative task diff. With
+commits enabled, review BASE_SHA through the current HEAD.
 
-Any modification affecting reviewed behavior
-invalidates the corresponding previous review
-and validation evidence.
+Any modification affecting reviewed behavior invalidates the
+corresponding review and validation evidence. Critically review
+the final diff after the last modification.
 
-The final diff must be critically reviewed
-after the last modification.
-
-Stop if repeated attempts produce no meaningful
-progress or required remediation becomes infeasible.
+Preserve workflow limits. Report BLOCKED if repeated attempts
+produce no meaningful progress or required repair is infeasible.
 
 # Completion Criteria
 
@@ -975,6 +1156,20 @@ Declare COMPLETE only when ALL conditions hold:
 9. Review and validation evidence correspond to
    the current code state.
 
+When local commits are enabled, also require:
+
+10. All intended implementation and repair changes are committed.
+
+11. The final reviewed commit hash equals HEAD in the selected worktree and branch.
+
+12. Validation evidence corresponds to the final committed state.
+
+13. No task-owned staged, unstaged, or untracked changes remain.
+
+14. All commits are recorded in the task ledger.
+
+15. Existing user changes are preserved.
+
 Passing tests alone cannot prove defect-free code.
 
 An auditor PASS alone is insufficient.
@@ -997,7 +1192,7 @@ report concisely:
 - Changes
 - Checks and results
 - Findings by priority
-- Fixes and verification evidence
+- Fixes, commit hashes when applicable, and verification evidence
 - Deferrals and rejections with reasons
 - Remaining P0/P1
 - Risks and blockers
@@ -1033,6 +1228,12 @@ COMPLETE | BLOCKED
 - Review scope and limitations
 - Findings and dispositions
 
+## Commit History
+
+- BASE_SHA, current HEAD, and final reviewed commit when applicable
+- Commit hashes, messages, review cycles, and linked finding IDs
+- Commit authorization or blocker when no commits were created
+
 ## Findings Summary
 - Unresolved P0 count
 - Unresolved P1 count
@@ -1059,9 +1260,64 @@ COMPLETE | BLOCKED
 - Never bypass independent review.
 - Never modify code directly as the orchestrator.
 - Never treat agent consensus as proof of correctness.
-- Never commit, push, or deploy without authorization.
+- Only the orchestrator may create Git commits.
+- Create local commits only when authorized by the user or applicable project policy.
+- Never push or deploy without separate authorization.
+- Never amend, rewrite, or squash commit history.
 - Avoid unnecessary token consumption and redundant work.
 - Report honestly.
+```
+
+#### タスク台帳の例
+
+台帳では各コミットを検証結果と対応する指摘に関連付ける。この例では、サイクル0は初回監査の前を指す。第1回監査後に2件、第2回監査後に1件の修正コミットを作成している。各コミットの `PASS` は品質検証の結果であり、最終監査の判定は監査対象のリビジョンとともに記録する。
+
+```yaml
+git:
+  base_sha: a000001
+  current_head: e82c041
+  final_reviewed_sha: e82c041
+
+commits:
+  - sha: a91f240
+    parent_sha: a000001
+    type: implementation
+    review_cycle: 0
+    message: "feat(auth): implement refresh token rotation"
+    files: [auth/refresh, tests/auth/refresh]
+    findings: []
+    validation: PASS
+
+  - sha: b72a103
+    parent_sha: a91f240
+    type: repair
+    review_cycle: 1
+    message: "fix(auth): invalidate previously issued tokens"
+    files: [auth/refresh, tests/auth/refresh]
+    findings: [F001, F003]
+    validation: PASS
+
+  - sha: c13d592
+    parent_sha: b72a103
+    type: repair
+    review_cycle: 1
+    message: "fix(auth): handle expired refresh tokens"
+    files: [auth/refresh, tests/auth/refresh]
+    findings: [F002]
+    validation: PASS
+
+  - sha: e82c041
+    parent_sha: c13d592
+    type: repair
+    review_cycle: 2
+    message: "fix(auth): prevent concurrent token reuse"
+    files: [auth/refresh, tests/auth/refresh]
+    findings: [F004]
+    validation: PASS
+
+final_review:
+  reviewed_sha: e82c041
+  verdict: PASS
 ```
 
 ### 5.6. 使用方法
@@ -1073,9 +1329,14 @@ $verified-implement
 
 ユーザー認証にリフレッシュトークンの
 ローテーション機能を追加して。
+
+初回実装と各修正単位について、必須の品質検証に合格したら
+個別にGitのローカルコミットを作成して。
+
+squash、amend、pushは禁止。
 ```
 
-Orchestratorが各Subagentを起動し、実装・監査・修正のワークフローを実行する。
+この呼び出しでは、ローカルコミットを明示的に許可している。プロジェクトの方針による許可も適用できる。Orchestratorは各Subagentを起動し、実装、検証、コミット、独立監査の進行を管理する。
 
 長時間の継続実行が必要な場合は、CodexのGoal機能との併用も検討できる。
 
@@ -1100,7 +1361,7 @@ Implementerには、過去の実装内容、コードベースの理解、修正
 
 ### Auditorを毎回新規生成する理由
 
-Auditorには過去の判断や実装者の説明に依存せず、最新の成果物を評価させる。
+Auditorには、元の要件と事実に基づく検証結果を渡し、現在のリビジョンの累積差分を評価させる。過去の監査結論や修正判断は監査前の入力から除外する。
 
 これはCold ReviewやBlind Reviewに近い考え方である。
 
@@ -1116,7 +1377,7 @@ Repair Plannerには過去の指摘、却下理由、修正方針、修正失敗
 
 ## 7. Orchestratorの軽量化
 
-Orchestratorに高度な技術的判断をさせるのではなく、明確な状態遷移に従わせる。
+Orchestratorは明確な状態遷移に従う。以下はローカルコミットが許可されている場合の処理フローである。
 
 ```text
 INITIALIZE
@@ -1125,29 +1386,75 @@ IMPLEMENT
     ↓
 QUALITY_GATE
     ↓
-AUDIT
-    ├── 合格 → COMPLETE
-    │
-    └── 不合格
-          ↓
-       REPAIR_PLAN
-          ↓
-       REPAIR
-          ↓
-       QUALITY_GATEへ戻る
+COMMIT
+    ↓
+AUDIT ← 一連の修正後に戻る
+    ↓
+TRIAGE
+    ↓
+EVALUATE
+    ├── 完了条件を満たす → COMPLETE
+    ├── 解消できない障害または上限到達 → BLOCKED
+    └── 修正が必要 → REPAIR_PLAN
+                          ↓
+                    修正単位ごとに実行
+                    REPAIR → QUALITY_GATE → COMMIT
+                          ↓
+                    最後の単位が完了 → AUDIT
 ```
 
-Orchestratorの役割は、各状態に対応するエージェントを起動し、結果を受け取り、次の状態に進むことである。
+Orchestratorは修正単位ごとに検証結果を確認してコミットし、次の単位を割り当てる。一連の修正が完了した時点で独立監査を1回行う構成にすると、修正ごとのAuditor起動にかかるコストを抑えながら、修正全体を監査できる。コミットを行わない場合は `COMMIT` を省略し、検証済みの作業ツリーを監査する。解消できない障害があれば、どの段階でも `BLOCKED` とする。
 
-以下の行為は禁止する。
+### コミットの粒度
 
-- 自分でコードを修正する
-- Auditorの監査を代行する
-- Repair Plannerの修正設計を代行する
-- 根拠なく監査指摘を却下する
-- 独断で完了条件を変更する
+初回実装を1つのコミットにまとめ、以降は論理的な修正単位ごとにコミットする。回帰テストは対応する修正と同じコミットに含める。根本原因を共有する指摘や、別々に適用すると中間状態を検証できない変更は、同じ修正単位にまとめる。
 
-責務を限定することで、Orchestratorの推論負荷とコンテキスト消費を抑えられる。
+リフレッシュトークンのローテーション機能では、たとえば以下の履歴になる。ハッシュとコミットメッセージは例示である。
+
+```text
+* e82c041 fix(auth): prevent concurrent token reuse
+|         第2回監査後に競合状態を修正
+|
+* c13d592 fix(auth): handle expired refresh tokens
+|         第1回監査後に有効期限切れの処理を修正
+|
+* b72a103 fix(auth): invalidate previously issued tokens
+|         第1回監査後に発行済みトークンの無効化を修正
+|
+* a91f240 feat(auth): implement refresh token rotation
+|         初回実装
+|
+* a000001 タスク開始前のHEAD
+```
+
+### 独立監査の対象
+
+`BASE_SHA` にはタスクで使用する作業ツリーの開始時点のコミットを記録する。Auditorを起動する前に、その作業ツリーの検証済みリビジョンを `HEAD_SHA` として確定する。以下のコマンドは、記録した作業ツリーのパスを指定して実行する。
+
+```bash
+git -C "$TASK_WORKTREE" diff "$BASE_SHA" "$HEAD_SHA"
+```
+
+`git diff HEAD~1 HEAD` で取得できるのは直近のコミットの差分であり、タスクのそれ以前の変更は含まれない。Auditorはタスク全体の累積差分を対象に、既存の呼び出し元、依存関係、連携箇所への影響も調べる。監査したハッシュはタスク台帳に残し、最終的な `HEAD` と照合できるようにする。
+
+```text
+          累積差分の独立監査
+  ┌───────────────────────────────────────┐
+BASE ── Initial implementation ── Fix 1 ── HEAD (Fix 2)
+                                    └──────┘
+                                    直近のコミットの差分
+```
+
+### コミットのタイミング
+
+| タイミング | 利点 | 欠点 |
+|---|---|---|
+| 修正直後 | すべての試行を記録できる | 不具合のある状態もコミットされうる |
+| **品質検証の合格後** | 検証済みの状態を単位ごとに記録できる | 独立監査で指摘が出る可能性がある |
+| 独立監査の合格後 | 監査済みの状態を記録できる | 途中の修正を追跡しにくい |
+| タスク完了時 | 履歴が簡潔になる | 個々の修正を追跡しにくい |
+
+この設計では、品質検証に合格してから独立監査の前にコミットする。プロジェクトの方針が専用の作業ブランチを認め、利用の許可を得ている場合は、最終監査が完了するまでそのブランチにコミットを置く。ローカルコミットは品質検証の通過を記録する。タスクの完了には独立監査とその他の完了条件を満たす必要がある。
 
 ---
 
@@ -1196,7 +1503,9 @@ AuditorのPASSだけで実装完了と判断してはならない。
 - Lint成功
 - 重大な未解決指摘が存在しない
 - ユーザーの受け入れ基準を満たしている
-- 最新のコードに対する監査が完了している
+- 最新の検証済みの状態に対し、タスク全体の独立監査が完了している
+
+コミットを行う場合、最終監査のコミットハッシュは現在の `HEAD` と一致している必要がある。検証結果はそのコミットに対応し、台帳にはタスクの全コミットが記録されていることを確認する。また、既存のユーザー変更を保全し、タスクの変更が未コミットのまま残っていないことを確認する。
 
 また、無限ループを防ぐため、監査回数や同一問題の修正回数に上限を設ける。
 
@@ -1209,7 +1518,7 @@ AuditorのPASSだけで実装完了と判断してはならない。
 | 重大な指摘 | 原則修正必須 |
 | 軽微な指摘 | 記録のみを許容 |
 | 要件外の改善 | 別タスク化 |
-| 上限到達 | 未完了として停止 |
+| 完了前の上限到達 | `BLOCKED` として停止 |
 
 ---
 
@@ -1226,10 +1535,11 @@ Markdownによって実行手順を定義し、LLMにその手順を守らせる
 | ループ回数 | 厳密なプログラム制御ではない |
 | 終了条件 | LLMが指示を遵守する必要がある |
 | 書き込み権限 | 指示だけでは読み取り専用を保証できない |
+| コミット方針 | ステージング、コミット、検証の規則はエージェントがSkillの指示を守ることに依存する |
 | コンテキスト分離 | 完全な独立性を保証できない |
 | 障害復旧 | 独自の永続的な状態管理を持たない |
 
-これらが実運用上の問題となった場合には、Codex Hooksによる終了条件の強化や、Codex SDKによる外部Orchestratorへの移行を検討する。
+厳密な制御が必要になった場合は、Codex Hooksによるポリシーの確認や、Codex SDKを使った外部OrchestratorによるGit操作と状態遷移の制御を検討する。
 
 ただし、最初から独自の実行基盤を開発する必要はない。
 
@@ -1298,9 +1608,26 @@ repair_planner:
 
 ---
 
+### 推奨するGitの運用設定
+
+| 設定項目 | 推奨方針 |
+|---|---|
+| コミット担当 | Orchestrator |
+| コミットの単位 | 初回実装と各論理修正単位 |
+| 修正単位の設計 | Repair Planner |
+| コミットのタイミング | 必須の品質検証に合格した後 |
+| 回帰テスト | 対応する変更と同じコミットに含める |
+| 独立監査の対象 | `BASE_SHA` から `HEAD_SHA` までの累積差分 |
+| コミットハッシュ | タスク台帳と最終報告に記録する |
+| amendとsquash | 禁止 |
+| pushとデプロイ | 別途許可が必要 |
+| エージェント構成 | 既存の4役 |
+
+Gitコミットを検証済みのチェックポイントとして扱う。Auditorが評価した状態をハッシュで特定でき、各指摘に対応した論理的な変更を履歴から追跡できる。問題が起きた場合の調査に役立ち、依存関係が許せば特定の修正を個別に取り消せる。
+
 ### 補足
 
-本記事のモデル構成は2026年12月時点を想定した設計案であり、実測ベンチマークに基づく最適解ではない。設定ファイルについても実機での動作検証は行っていない。
+本記事のモデル構成は2026年12月時点を想定した設計案であり、実測ベンチマークに基づく最適解ではない。設定ファイルとGitワークフローは設計案であり、実際のCodexセッションでの動作検証は行っていない。
 
 利用可能なモデルID、推論強度、Subagentの権限設定については、使用するCodexのバージョンと契約環境に応じて確認する必要がある。
 
