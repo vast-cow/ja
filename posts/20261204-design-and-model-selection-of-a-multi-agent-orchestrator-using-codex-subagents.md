@@ -657,10 +657,19 @@ Implementer:
 
 Auditor:
 - Spawn a fresh auditor for every review cycle.
-- Do not intentionally provide the implementer's
-  conversation history, self-assessment, or justification.
-- Provide only requirements, scope, code state,
-  and relevant validation evidence.
+- Disable parent conversation history inheritance
+  explicitly when spawning:
+  - Multi-Agent V2: fork_turns="none"
+  - Multi-Agent V1: fork_context=false
+- Never rely on default fork behavior.
+- Never reuse an auditor from a previous review cycle.
+- Provide only original requirements, acceptance
+  criteria, scope, code state, and factual
+  validation evidence.
+- Do not provide implementation justifications,
+  self-assessments, previous audit conclusions,
+  or repair planner decisions before the independent
+  review is completed.
 - Wait for the result and close the completed auditor.
 
 Repair Planner:
@@ -763,17 +772,40 @@ Avoid unnecessarily repeating valid checks.
 
 Increment the review cycle counter.
 
-Spawn a fresh auditor.
+## Spawn an isolated auditor
 
-Provide:
-- Original requirements
+Spawn a fresh auditor with parent conversation
+history inheritance explicitly disabled.
+
+Inspect the available spawn_agent tool schema:
+
+- If fork_turns is supported:
+  set fork_turns="none".
+- Otherwise, if fork_context is supported:
+  set fork_context=false.
+
+Never omit the supported fork parameter.
+Never pass both parameters.
+
+If parent history inheritance cannot be disabled,
+report the limitation and do not claim that
+an independent blind review was performed.
+
+## Review Input
+
+Provide only:
+- Original user requirements
 - Acceptance criteria
 - Repository base and initial state
 - Current code state and full relevant diff
-- Validation results
+- Factual validation commands and results
 
-Do not provide implementation justifications
-or prior audit conclusions during the initial review.
+Do not provide:
+- Implementer's conversation history
+- Implementation justifications
+- Implementer's self-assessment
+- Previous audit findings or conclusions
+- Repair planner decisions
 
 Require critical review of the full relevant diff,
 including callers and integrations.
@@ -781,6 +813,8 @@ including callers and integrations.
 Wait for the auditor to finish.
 
 Collect and record:
+- Agent identifier
+- History inheritance mode used
 - Reviewed code state
 - Review scope
 - Verdict
@@ -928,7 +962,9 @@ Declare COMPLETE only when ALL conditions hold:
 5. Fixes are verified with evidence.
 
 6. The final diff has been independently and
-   critically reviewed after the last modification.
+   critically reviewed after the last modification
+   by a fresh auditor spawned with parent
+   conversation history inheritance disabled.
 
 7. No known actionable regression or required
    in-scope remediation remains.
