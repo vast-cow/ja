@@ -155,10 +155,10 @@ Repair Plannerは、Auditorが発見した問題について修正の必要性�
 | 判定 | 意味 |
 |---|---|
 | FIX | 指摘が妥当であり修正が必要 |
-| REJECT | 指摘が誤っている、または根拠が不足 |
-| DEFER | 妥当だが今回の実装範囲外 |
-| INVESTIGATE | 追加検証が必要 |
-| ESCALATE | ユーザーの判断が必要 |
+| REJECT | 反証により指摘が妥当でないと判断できる |
+| DEFER | 妥当な指摘だが、延期理由を記録したうえで残留リスクを許容できる |
+| INVESTIGATE | 指摘を判定するために対象を絞った追加調査が必要 |
+| ESCALATE | ユーザーからの情報提供や許可、またはタスクの範囲を超える判断が必要 |
 
 `FIX` と判定した指摘については、根本原因、修正対象、副作用、必要なテストを特定する。修正は、個別に検証できるコミット単位にまとめる。
 
@@ -505,7 +505,12 @@ Prioritize correctness, security, and simplicity.
 
 ## Triage
 
-Deduplicate findings by root cause.
+Match current findings to the ledger by root cause.
+Re-evaluate a previously decided finding under the same ID only
+when related code changes, a new failure example, or evidence
+that overturns the prior decision warrants it. Carry over the
+previous judgment for a rephrased finding with no new evidence.
+Keep the existing investigation and repair counts.
 
 For each finding, independently evaluate:
 
@@ -530,16 +535,18 @@ P1:
 Fix and verify. Add regression tests as needed.
 Never defer verified actionable in-scope P1 findings.
 
-P2:
-Fix when the benefit justifies cost and risk.
-Otherwise defer with rationale and residual risk.
-
-P3:
-Fix when clearly useful and low-risk.
-Otherwise defer or reject with justification.
+P2/P3:
+Default to DEFER for valid findings. Record the deferral reason
+and residual risk. Use FIX only when evidence demonstrates
+an acceptance criterion violation, a concrete regression caused
+by the change, or an unacceptable risk.
 
 Never defer acceptance violations or unacceptable risks.
 Never downgrade a real issue merely to permit completion.
+
+If only minor findings with justified deferrals remain, report
+NO_REPAIR_REQUIRED. The Orchestrator marks the round COMPLETE
+once all other completion conditions are met.
 
 ## Dispositions
 
@@ -547,24 +554,28 @@ FIX:
 Verified actionable issue requiring remediation.
 
 DEFER:
-Valid issue that does not require remediation
-in the current task. Explain residual risk.
+Valid issue that can wait. Record the deferral reason
+and acceptable residual risk.
 
 REJECT:
 False positive or invalid finding.
 Provide concrete counterevidence.
 
 INVESTIGATE:
-Insufficient evidence. Request targeted investigation
-or a reproducible test.
+Specify the facts to confirm and the evidence needed for a
+decision before requesting a targeted check. Allow at most one
+additional investigation per concern under its existing finding ID.
+Provide the investigation count and result for the ledger.
+If the investigation leaves uncertainty that affects acceptance,
+identify the missing evidence, mark the finding BLOCKED, and
+return BLOCKED as the overall triage status.
 
 ESCALATE:
 Requires user authorization, missing information,
 or a decision that exceeds the task scope.
 
-Unverified does not mean false positive.
-Unresolved material P0/P1 allegations require
-additional verification or escalation.
+Use INVESTIGATE or ESCALATE for material P0/P1 allegations
+that still need verification, subject to the investigation limit.
 
 ## Repair Planning
 
@@ -623,12 +634,14 @@ For every finding:
 - Rationale
 - Fix cost and risk
 - Residual risk
+- Investigation count and result
+- Missing evidence if blocked
 
 REPAIR_UNITS:
 Ordered repair units with the fields listed above.
 
 INVESTIGATION_PLAN:
-Additional checks needed to resolve uncertainty.
+Finding IDs, facts to confirm, and evidence needed for the decision.
 
 SUMMARY:
 - Outstanding P0/P1
@@ -636,6 +649,7 @@ SUMMARY:
 - Acceptance violations
 - Unacceptable residual risks
 - Required user decisions
+- Finding IDs and reasons that require another round, for the ledger
 
 STATUS:
 REPAIR_REQUIRED | NO_REPAIR_REQUIRED | BLOCKED
@@ -777,6 +791,7 @@ Wait for implementation to finish before auditing.
 
 MAX_REVIEW_CYCLES: 5
 MAX_SAME_FINDING_REPAIR_ATTEMPTS: 2
+MAX_SAME_FINDING_INVESTIGATIONS: 1
 
 These are safety limits, not completion criteria.
 
@@ -832,8 +847,11 @@ Maintain a concise task ledger containing:
 - Commit entries recorded in Step 3.5
 - Acceptance criteria status
 - Validation evidence
-- Finding IDs and dispositions
+- Finding IDs, root causes, and dispositions with supporting evidence
+- Deferral reasons and residual risk for deferred findings
+- Investigation count and results per finding ID, including missing evidence if blocked
 - Repair attempts
+- Finding IDs and reasons that required each subsequent review cycle
 - Residual risks and blockers
 
 Preserve this ledger across context compaction
@@ -1017,9 +1035,9 @@ Provide:
 - Previous repair attempts
 - Finding ledger
 
-Require every finding to receive a disposition:
+Require a disposition or blocked status for every finding:
 
-FIX | DEFER | REJECT | INVESTIGATE | ESCALATE
+FIX | DEFER | REJECT | INVESTIGATE | ESCALATE | BLOCKED
 
 Apply the following policy:
 
@@ -1033,15 +1051,11 @@ Major correctness, reliability, security,
 or functionality defect.
 Fix and verify; add regression tests as needed.
 
-P2:
-Moderate defect.
-Fix when benefit justifies cost and risk;
-otherwise defer with rationale and residual risk.
-
-P3:
-Minor defect.
-Fix when clearly useful and low-risk;
-otherwise defer or reject.
+P2/P3:
+Default to DEFER for valid findings. Record the deferral reason
+and residual risk. Use FIX only when evidence demonstrates
+an acceptance criterion violation, a concrete regression caused
+by the change, or an unacceptable risk.
 
 Never defer verified actionable in-scope P0/P1,
 acceptance violations, or unacceptable risks.
@@ -1049,45 +1063,49 @@ acceptance violations, or unacceptable risks.
 Explain false positives with counterevidence.
 Never downgrade real issues to enable completion.
 
-Maintain stable finding identities across cycles.
-Deduplicate repeated findings by root cause.
+Have the Repair Planner match findings to the ledger by root cause.
+Re-evaluate a previously decided finding under the same ID only
+when related code changes, a new failure example, or evidence
+that overturns the prior decision warrants it. If the finding
+is only rephrased, carry over the previous judgment. Preserve
+the investigation and repair counts under the same ID.
 
 If a previous finding disappears from a later audit,
 do not automatically mark it resolved.
 Require verification evidence.
 
-For material disagreements, request targeted
-verification or an additional independent assessment.
-
-Unresolved material uncertainty is a blocker
-when it prevents safe completion.
+Before using INVESTIGATE, require the facts to confirm and the
+evidence needed for a decision. Allow at most one additional
+investigation per concern. Record its count and result in the
+ledger under the finding ID. If uncertainty that affects
+acceptance remains afterward, record the missing evidence and
+mark the finding BLOCKED.
 
 # Step 6: Evaluate
 
 Evaluate completion against the explicit
 Completion Criteria below.
 
-If all criteria are satisfied:
+If all criteria are satisfied, including when only minor findings
+with documented deferrals remain:
 - Proceed to Final Report with COMPLETE.
 
+If a finding is BLOCKED or a mandatory condition cannot be satisfied:
+- Proceed to Final Report with BLOCKED.
+
+If targeted investigation is pending:
+- Run it within the per-finding limit and record the outcome.
+- Return to Triage with the evidence. An unchanged code state
+  with valid review and validation evidence needs no new audit.
+
 If actionable issues require fixes:
+- Confirm the repair limits allow the fixes and the review limit
+  allows a fresh audit afterward. Report BLOCKED if either limit
+  prevents required work.
+- Record the finding IDs and reasons that require the next review
+  cycle in the ledger.
 - Obtain an ordered plan of approved repair units from the
   repair_planner, then proceed to Remediate.
-
-If only investigation is required:
-- Delegate targeted investigation.
-- Re-evaluate findings and completion.
-
-If findings are validly deferred or rejected
-and no code changes are required:
-- Do not perform a redundant implementation cycle.
-- Complete only if all completion criteria are met.
-
-If a mandatory condition cannot be satisfied:
-- Proceed to Final Report with BLOCKED.
-
-If the review or repair limit is reached:
-- Proceed to Final Report with BLOCKED.
 
 # Step 7: Remediate
 
@@ -1394,8 +1412,9 @@ TRIAGE
     ↓
 EVALUATE
     ├── 完了条件を満たす → COMPLETE
-    ├── 解消できない障害または上限到達 → BLOCKED
-    └── 修正が必要 → REPAIR_PLAN
+    ├── 障害や上限により必要な作業を実行できない → BLOCKED
+    ├── 追加調査が必要で、調査枠が残っている → INVESTIGATE → TRIAGE
+    └── 修正が必要で、上限内で実行できる → REPAIR_PLAN
                           ↓
                     修正単位ごとに実行
                     REPAIR → QUALITY_GATE → COMMIT
@@ -1467,7 +1486,7 @@ BASE ── Initial implementation ── Fix 1 ── HEAD (Fix 2)
 | 初回実装 | Sol / high |
 | 初回監査 | Astra / high |
 | 通常の修正 | Sol / high |
-| 同一問題の再発 | Astra / high |
+| 新しい証拠で確認された同一問題の再発 | Astra / high |
 | 難しい問題の修正設計 | Astra / xhigh |
 | 最終監査 | Astra / xhigh |
 
@@ -1514,11 +1533,20 @@ AuditorのPASSだけで実装完了と判断してはならない。
 | 設定 | 初期値 |
 |---|---|
 | 最大監査回数 | 5回 |
-| 同一指摘の修正上限 | 2回 |
-| 重大な指摘 | 原則修正必須 |
-| 軽微な指摘 | 記録のみを許容 |
+| 同一指摘の修正試行の上限 | 2回 |
+| 同じ懸念に対する追加調査の上限 | 1回 |
+| 確認済みで対応が必要なスコープ内のP0/P1指摘 | 修正して検証する |
+| 妥当なP2/P3指摘 | 原則として `DEFER` |
 | 要件外の改善 | 別タスク化 |
-| 完了前の上限到達 | `BLOCKED` として停止 |
+| 上限により必要な作業を実行できない場合 | `BLOCKED` として停止 |
+
+### 修正ループの継続条件
+
+- **P2/P3の指摘。** 延期理由と残留リスクをタスク台帳に記録する。受け入れ基準への違反、今回の変更による具体的な回帰、または許容できないリスクを証拠で示せる場合に限り、`FIX` とする。延期理由が明確な軽微な指摘だけが残り、その他の完了条件をすべて満たしていれば、そのラウンドを `COMPLETE` とする。
+- **追加調査。** `INVESTIGATE` とする前に、確認する事実と判定に必要な証拠を明示する。同じ懸念に対する追加調査は1回までとし、調査回数と結果を指摘IDごとに台帳に記録する。調査後も受け入れ可否に影響する不確実性が残る場合は、不足している証拠を記録し、その指摘を `BLOCKED` としてループを停止する。
+- **判定済みの指摘。** Repair Plannerは根本原因で過去の指摘と照合する。解決済みなど、すでに判定した指摘を再評価するのは、関連するコード変更、新しい失敗例、または前回の判定を覆す証拠がある場合に限る。その際は同じ指摘IDを使う。表現を変えただけの指摘には前回の判定を引き継ぐ。調査回数と修正回数も同じIDで引き継ぐ。
+
+修正のために次のラウンドが必要になった場合は、その理由と該当する指摘IDを台帳に記録する。ラウンドごとに新しいAuditorが独立監査を行い、最後の変更後の状態を検証する。追加調査後も現在の監査結果と検証結果が有効であれば、新たな証拠を使って同じラウンド内でトリアージを更新する。
 
 ---
 
