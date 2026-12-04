@@ -32,7 +32,7 @@ CodexのSkillsとSubagentsを活用すれば、外部Orchestratorや独自のエ
 |---|---|:---:|:---:|
 | Orchestrator | 進行管理、検証結果の確認、コミット管理、完了判定 | 不可 | 許可がある場合のみ |
 | Implementer | 割り当てられた変更と回帰テストの実装 | 可 | 不可 |
-| Auditor | タスクの累積差分の独立監査 | 不可 | 不可 |
+| Auditor | タスクの累積差分と影響を受ける挙動の独立監査 | 不可 | 不可 |
 | Repair Planner | 監査指摘のトリアージと論理的な修正単位の設計 | 不可 | 不可 |
 
 Orchestratorを親スレッドとし、残りの3つをCodexのSubagentとして起動する。ステージングとコミットはOrchestratorに集約し、Implementerは自身の変更をコミットできる状態かどうかの判定を行わない。
@@ -42,7 +42,7 @@ Orchestratorを親スレッドとし、残りの3つをCodexのSubagentとして
 1. Orchestratorが呼び出し元のGitの状態を記録し、ローカルコミットの許可を確認する。実装前に、タスクで使用する作業ツリーの開始時点のコミットを `BASE_SHA` として記録する。
 2. Implementerが初回実装と回帰テストの変更を終え、ファイルの編集を止めて、対象差分とともに `READY_FOR_VALIDATION` を返す。
 3. Orchestratorがコミットの許可と対象差分を確認し、通常のGitフックを有効にしたままコミットする。台帳に `PENDING` を記録した後、そのコミットに対して必須の品質検証を実行し、結果を記録する。コミットを省略する場合は、Implementerが作業を終えた時点の作業ツリーに対して同じ検証を実行する。
-4. 必須チェックが失敗した場合は、そのコミットを履歴に残し、失敗を台帳に記録する。修正できる場合は既存の試行上限の範囲でImplementerに差し戻し、同じ引き渡し、コミット、検証の手順を繰り返す。必須チェックの合格後に、新しいAuditorが累積差分を監査する。
+4. 必須チェックが失敗した場合は、そのコミットを履歴に残し、失敗を台帳に記録する。修正できる場合は既存の試行上限の範囲でImplementerに差し戻し、同じ引き渡し、コミット、検証の手順を繰り返す。必須チェックの合格後に、新しいAuditorが累積差分を監査する。初回監査と再監査のたびに、Orchestratorは元のユーザー要件に基づく一連の作業の対象機能、期待される挙動、受け入れ基準を、累積差分および検証結果とともに渡す。
 5. 指摘があればRepair Plannerがトリアージする。Orchestratorは完了条件を確認し、追加の修正が必要な場合は実行順を含む修正計画を受け取る。
 6. Implementerは承認済みの修正単位を1件ずつ実装し、その都度、対象差分とともに `READY_FOR_VALIDATION` を返す。Orchestratorは修正単位ごとにコミットと検証の手順を繰り返してから、次の単位を割り当てる。
 7. 一連の修正の実装と検証がすべて終わった時点で、新しいAuditorが累積差分をまとめて1回監査する。完了条件をすべて満たせば `COMPLETE`、解消できない障害や続行できない上限があれば `BLOCKED` とする。
@@ -122,7 +122,7 @@ Implementerはコードの読み書きやツール実行を頻繁に行うため
 
 ### 3.3. Auditor：GPT-6.2 Astra / xhigh
 
-Auditorは検証済みのリビジョンを対象に、タスクの累積差分を独立して監査する。
+Auditorは検証済みの状態を対象に、タスク全体の累積差分を独立して監査する。既存コードでは、対象機能または今回の変更の影響が及ぶ呼び出し元、依存関係、連携箇所まで調べる。各指摘には、対象機能または変更との具体的な関係を示す。
 
 今回の構成では、特に推論能力を重視するエージェントである。
 
@@ -133,7 +133,7 @@ Auditorは検証済みのリビジョンを対象に、タスクの累積差分�
 - エッジケース
 - 並行処理の競合状態
 - セキュリティ上の問題
-- 既存機能への回帰
+- 影響を受ける既存機能の回帰
 - テストの妥当性
 - 不要な変更
 - エラーハンドリング
@@ -362,12 +362,23 @@ not the implementer's confidence or justification.
 
 ## Review
 
-Inspect the full relevant diff against its base,
-including changed files, callers, dependencies,
-integrations, and affected existing behavior.
+Use the target features, expected behavior, and acceptance criteria
+provided for the full series of work in this audit round. Examine
+the entire cumulative task diff against its base, including any
+unintended changes. Inspect existing callers, dependencies, and
+integrations only as far as the target features or current changes
+affect them.
+
+If existing code contributes to a failure in a target feature,
+follow that path. Leave unrelated pre-existing bugs outside
+reproduction, root-cause investigation, and audit findings.
+For refresh token rotation, trace existing callers that allow
+token reuse. Unrelated display defects are outside the audit scope.
 
 When given BASE_SHA and HEAD_SHA, inspect the cumulative task
-diff and code at those revisions. Record HEAD_SHA in the report.
+diff and code at those revisions. For an uncommitted review, use
+the supplied validated working-tree state and cumulative task diff.
+Record the exact reviewed state in the report.
 
 Evaluate:
 
@@ -416,7 +427,7 @@ For every finding, provide:
 - Concrete failure scenario
 - Evidence
 - Actual or potential impact
-- Scope: IN_SCOPE | OUT_OF_SCOPE | UNCERTAIN
+- Specific connection to a target feature, its expected behavior, or a current change
 - Confidence: VERIFIED | SUSPECTED
 - Estimated fix cost and risk
 - Suggested verification method
@@ -449,7 +460,7 @@ REVIEWED_STATE:
 Identify the exact revision or working-tree state reviewed.
 
 REVIEW_SCOPE:
-Files, integrations, and behavior inspected.
+Target features, changed files, and affected existing code inspected.
 
 ACCEPTANCE:
 Satisfied, violated, or unverified criteria.
@@ -493,6 +504,11 @@ the smallest effective remediation.
 Prioritize correctness, security, and simplicity.
 
 ## Triage
+
+Confirm each finding's connection to a target feature or current
+change before investigating its cause. Reject unrelated pre-existing
+issues as out of scope and exclude them from repair units and
+re-audit triggers.
 
 Match current findings to the ledger by root cause.
 Re-evaluate a previously decided finding under the same ID only
@@ -547,8 +563,8 @@ Valid issue that can wait. Record the deferral reason
 and acceptable residual risk.
 
 REJECT:
-False positive or invalid finding.
-Provide concrete counterevidence.
+False positive, invalid finding, or unrelated pre-existing issue.
+Provide the evidence for the rejection.
 
 INVESTIGATE:
 Specify the facts to confirm and the evidence needed for a
@@ -758,9 +774,10 @@ Auditor:
   - Multi-Agent V1: fork_context=false
 - Never rely on default fork behavior.
 - Never reuse an auditor from a previous review cycle.
-- Provide only original requirements, acceptance
-  criteria, scope, code state, and factual
-  validation evidence.
+- For every audit, provide the full task's target features,
+  expected behavior, and acceptance criteria derived from the
+  original user request. Include the cumulative task diff,
+  exact code state, and factual validation evidence.
 - Do not provide implementation justifications,
   self-assessments, previous audit conclusions,
   or repair planner decisions before the independent
@@ -963,30 +980,26 @@ an independent blind review was performed.
 Verify the selected worktree path and branch before reviewing.
 When local commits are enabled, confirm its HEAD matches the
 latest recorded task commit, or BASE_SHA if no commit was needed.
-Capture that revision as HEAD_SHA. Provide:
-
-- Selected worktree path and branch
-- Original task base commit (BASE_SHA)
-- Current committed revision (HEAD_SHA)
-- Full relevant diff from BASE_SHA to HEAD_SHA
-- Validation evidence for HEAD_SHA
-
-Review the cumulative task diff and inspect affected existing
-behavior, callers, dependencies, and integrations at HEAD_SHA.
-Record the exact reviewed commit hash.
+Capture that validated revision as HEAD_SHA. Collect the entire
+cumulative task diff from BASE_SHA to HEAD_SHA.
 
 When reviewing without commits, record the exact validated
-working-tree state, including relevant untracked additions.
-Review the full task diff from the selected checkout's initial state.
+working-tree state. Collect the cumulative task diff from the
+checkout's initial state, including staged, unstaged, and
+untracked task changes. Exclude unrelated pre-existing changes
+using the recorded initial state.
 
 ## Review Input
 
-Provide only:
-- Original user requirements
-- Acceptance criteria
-- Repository base and initial state
-- Current code state and full relevant diff
-- Factual validation commands and results
+For every initial audit and re-audit, derive a self-contained
+description of the full task from the original user requirements.
+Provide:
+
+- Target features for the full series of changes and their expected behavior
+- Acceptance criteria and relevant scope constraints
+- Selected worktree path, branch, initial state, and BASE_SHA
+- Exact validated state and full cumulative task diff
+- Factual validation commands and results for that state
 
 Do not provide:
 - Implementer's conversation history
@@ -996,8 +1009,11 @@ Do not provide:
 - Repair planner decisions
 - The task ledger or annotated repair history
 
-Require critical review of the full relevant diff,
-including callers and integrations.
+Require review of the entire cumulative task diff and the
+existing code specifically affected by the target features or
+current changes. Require each finding to identify that connection.
+Exclude unrelated pre-existing bugs from reproduction and
+root-cause investigation.
 
 Wait for the auditor to finish.
 
@@ -1019,13 +1035,18 @@ Close the completed auditor.
 
 # Step 6: Triage
 
+Use the connection to a target feature or current change to
+determine whether a finding belongs in the task. Exclude unrelated
+pre-existing bugs from investigation, repair plans, and reasons
+to start a re-audit.
+
 When findings exist, delegate triage
 to the repair_planner.
 
 Provide:
-- Requirements and acceptance criteria
+- Target features, expected behavior, scope, and acceptance criteria
 - Current code state
-- Audit findings
+- Audit findings and their connection to the task
 - Validation evidence
 - Previous repair attempts
 - Finding ledger
@@ -1093,7 +1114,7 @@ If targeted investigation is pending:
 - Return to Triage with the evidence. An unchanged code state
   with valid review and validation evidence needs no new audit.
 
-If actionable issues require fixes:
+If actionable in-scope issues require fixes:
 - Confirm the repair limits allow the fixes and the review limit
   allows a fresh audit afterward. Report BLOCKED if either limit
   prevents required work.
@@ -1357,8 +1378,10 @@ Codexを起動し、以下のようにSkillを呼び出す。
 ```text
 $verified-implement
 
-ユーザー認証にリフレッシュトークンの
-ローテーション機能を追加して。
+ユーザー認証にリフレッシュトークンのローテーション機能を
+追加して。更新が成功したら新しいトークンを発行し、使用済みの
+トークンを無効化して。有効期限切れのトークンは拒否し、
+同じトークンを使う同時リクエストは最大1件だけ成功させて。
 
 初回実装と各修正単位の実装が完了したら、その都度Gitの
 ローカルコミットを作成し、監査前にそのコミットに対して
@@ -1393,7 +1416,7 @@ Implementerには、過去の実装内容、コードベースの理解、修正
 
 ### Auditorを毎回新規生成する理由
 
-Auditorには、元の要件と事実に基づく検証結果を渡し、現在のリビジョンの累積差分を評価させる。過去の監査結論や修正判断は監査前の入力から除外する。
+新しいAuditorには毎回、元のユーザー要件から整理したタスク全体の対象機能、期待される挙動、受け入れ基準を渡す。累積差分と事実に基づく検証結果は、現在の検証済みの状態に対応させる。過去の監査結論や修正判断は監査前の入力から除外する。
 
 これはCold ReviewやBlind Reviewに近い考え方である。
 
@@ -1472,13 +1495,15 @@ Orchestratorは修正単位ごとにコミットと検証を行い、必須チ�
 
 ### 独立監査の対象
 
-`BASE_SHA` にはタスクで使用する作業ツリーの開始時点のコミットを記録する。Auditorを起動する前に、その作業ツリーの検証済みリビジョンを `HEAD_SHA` として確定する。以下のコマンドは、記録した作業ツリーのパスを指定して実行する。
+`BASE_SHA` にはタスクで使用する作業ツリーの開始時点のコミットを記録する。コミットを使う場合は、Auditorを起動する前に検証済みリビジョンを `HEAD_SHA` として確定する。以下のコマンドは、記録した作業ツリーのパスを指定して実行する。
 
 ```bash
 git -C "$TASK_WORKTREE" diff "$BASE_SHA" "$HEAD_SHA"
 ```
 
-`git diff HEAD~1 HEAD` で取得できるのは直近のコミットの差分であり、タスクのそれ以前の変更は含まれない。Auditorはタスク全体の累積差分を対象に、既存の呼び出し元、依存関係、連携箇所への影響も調べる。監査したハッシュはタスク台帳に残し、最終的な `HEAD` と照合できるようにする。
+`git diff HEAD~1 HEAD` で取得できるのは直近のコミットの差分であり、タスクのそれ以前の変更は含まれない。コミットを省略する場合は、作業ツリーの開始時点から検証済みの状態までのタスク全体の差分を集める。タスクで追加した未追跡ファイルも含める。監査した状態はタスク台帳に記録し、コミットを使った場合は最終的な `HEAD` とハッシュを照合できるようにする。
+
+Auditorは累積差分の全体を監査する。既存コードでは対象機能や今回の変更の影響が及ぶ経路まで追い、指摘ごとにその関係を明示する。たとえば、ローテーション後のトークンを再利用できてしまう既存の呼び出し元は調査の対象になる。トークン処理と無関係な表示の不具合は対象外とする。無関係な既存不具合は再現や根本原因の調査から除外し、修正計画や再監査のきっかけにも使わない。
 
 ```text
           累積差分の独立監査
@@ -1546,7 +1571,7 @@ AuditorのPASSだけで実装完了と判断してはならない。
 - Lint成功
 - 重大な未解決指摘が存在しない
 - ユーザーの受け入れ基準を満たしている
-- 最新の検証済みの状態に対し、タスク全体の独立監査が完了している
+- 最新の検証済みの状態に対し、タスク全体の累積差分と影響を受ける既存の挙動の独立監査が完了している
 
 コミットを行う場合、最終監査のコミットハッシュは現在の `HEAD` と一致している必要がある。検証結果はそのコミットに対応し、台帳にはタスクの全コミットが記録されていることを確認する。また、既存のユーザー変更を保全し、タスクの変更が未コミットのまま残っていないことを確認する。
 
@@ -1570,7 +1595,7 @@ AuditorのPASSだけで実装完了と判断してはならない。
 - **追加調査。** `INVESTIGATE` とする前に、確認する事実と判定に必要な証拠を明示する。同じ懸念に対する追加調査は1回までとし、調査回数と結果を指摘IDごとに台帳に記録する。調査後も受け入れ可否に影響する不確実性が残る場合は、不足している証拠を記録し、その指摘を `BLOCKED` としてループを停止する。
 - **判定済みの指摘。** Repair Plannerは根本原因で過去の指摘と照合する。解決済みなど、すでに判定した指摘を再評価するのは、関連するコード変更、新しい失敗例、または前回の判定を覆す証拠がある場合に限る。その際は同じ指摘IDを使う。表現を変えただけの指摘には前回の判定を引き継ぐ。調査回数と修正回数も同じIDで引き継ぐ。
 
-修正のために次のラウンドが必要になった場合は、その理由と該当する指摘IDを台帳に記録する。ラウンドごとに新しいAuditorが独立監査を行い、最後の変更後の状態を検証する。追加調査後も現在の監査結果と検証結果が有効であれば、新たな証拠を使って同じラウンド内でトリアージを更新する。
+対象機能や今回の変更に関係する修正のために次のラウンドが必要になった場合は、その理由と該当する指摘IDを台帳に記録する。ラウンドごとに新しいAuditorが独立監査を行い、最後の変更後の状態を検証する。追加調査後も現在の監査結果と検証結果が有効であれば、新たな証拠を使って同じラウンド内でトリアージを更新する。
 
 ---
 
@@ -1671,7 +1696,7 @@ repair_planner:
 | 必須の品質検証 | コミット後に実行。省略時は実装完了時の作業ツリーに対して実行 |
 | 検証失敗時 | 失敗したコミットを履歴に残し、試行上限内で追加修正をコミット |
 | 回帰テスト | 対応する変更と同じコミットに含める |
-| 独立監査の対象 | `BASE_SHA` から `HEAD_SHA` までの累積差分 |
+| 独立監査の対象 | 検証済みの状態までのタスク全体の累積差分と、対象機能や今回の変更の影響を受ける既存コード |
 | コミットハッシュ | タスク台帳と最終報告に記録する |
 | amendとsquash | 禁止 |
 | pushとデプロイ | 別途許可が必要 |
