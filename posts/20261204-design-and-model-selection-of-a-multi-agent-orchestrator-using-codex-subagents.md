@@ -724,8 +724,15 @@ repair_units:
 ```markdown
 ---
 name: verified-implement
-description: Implement code through independent validation, critical review, finding triage, and remediation until acceptance criteria are satisfied without unacceptable risk.
+description: Use only when the user explicitly requests verified-implement in the current request. Implement code through independent validation, critical review, finding triage, and remediation until acceptance criteria are satisfied without unacceptable risk.
 ---
+
+# Invocation
+
+Run this workflow only when the user invokes $verified-implement
+or explicitly asks to use verified-implement in the current request.
+A matching task description, a previous invocation, or a standing
+project instruction alone does not activate this skill.
 
 # Goal: Correct, Secure, Maintainable Code
 
