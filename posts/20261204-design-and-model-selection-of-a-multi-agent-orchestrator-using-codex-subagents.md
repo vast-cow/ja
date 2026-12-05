@@ -829,12 +829,38 @@ before auditing. Step 9 governs overlap with final full verification.
 
 ## Waiting for Agents and Checks
 
-For long-running work, use completion notifications when available
-or wait on the existing agent or process session. If neither is
-available, check at intervals aligned with the timeout and expected
-progress reports. Keep ownership until you collect the agent result
-or command exit code, output, and failures, including timeouts.
-Record the outcome in the ledger.
+While a subagent works, first advance any work that is independent of
+its result and does not interfere with the audit target or verification
+results. Collect results as completion notifications arrive.
+
+When a required result is still pending and there is no independent work to
+advance, use the dedicated subagent wait tool available in the current
+Codex session. Normally wait 300–600 seconds per call, using the tool's
+documented timeout unit and allowed range. If the maximum is below
+300 seconds, use that maximum. Avoid short polling intervals when a
+completion notification can end the wait early.
+
+- On completion, collect the subagent's result and record the outcome
+  in the ledger.
+- If the wait times out, treat the result as pending. If the subagent is
+  still working and its result is required, repeat the long wait when
+  there is no independent work to advance.
+- On abnormal exit, record the cause if known and any missing results.
+  Follow the existing recovery procedure for the affected agent.
+- If the user interrupts, review the new instructions before
+  deciding whether to resume.
+
+If the dedicated tool is unavailable, rely on completion notifications
+or wait on the existing session. If neither is available, check at
+intervals suited to the expected duration. Skip redundant status checks,
+reasoning, routine progress updates, and duplicate wait calls while
+the state is unchanged.
+
+For verification commands, wait on the existing process session and
+collect the exit code, output, and failure evidence, including command
+timeouts.
+Record the outcome in the ledger. Follow the independent review and
+verification requirements in Steps 4, 5, and 9.
 
 # Workflow Limits
 
@@ -1695,7 +1721,17 @@ Repair Plannerには過去の指摘、却下理由、修正方針、修正失敗
 
 これにより、同じ修正方針を繰り返し提案する問題を抑制できる。
 
-エージェントの実行や検証に時間がかかる場合は、完了通知を使うか、既存のセッションで完了を待つ。どちらも利用できなければ、タイムアウトや進捗報告に合わせた間隔で確認する。Orchestratorはエージェントの結果、コマンドの終了コード、失敗の証拠を回収してから次に進む。
+### サブエージェントの待機
+
+サブエージェントの作業中、Orchestratorは、その結果に依存せず、監査対象や検証結果にも干渉しない作業を先に進める。その間に完了通知が届いたら、該当するサブエージェントの結果を回収して台帳に記録する。
+
+並行して進められる作業がなく、結果が必要な場合は、利用中のCodexが提供するサブエージェント専用の待機ツールを使う。1回の待機は原則300〜600秒とし、引数の単位と許容範囲はツールの仕様に従う。上限が300秒未満ならその上限を使う。完了通知で待機が早期に解除される場合は、短周期のポーリングを避ける。
+
+待機がタイムアウトしたら結果を未確定として扱う。サブエージェントが作業を継続していて結果が必要なら、独立した作業を進められるか確認し、必要に応じて長時間待機を繰り返す。異常終了時は、判明した原因と未取得の結果を記録し、既存の復旧手順に従う。ユーザーが中断した場合は、新しい指示を確認してから継続を判断する。
+
+専用ツールが使えない場合は、完了通知か既存セッションの待機機能を使う。どちらも使えない場合に限り、予想所要時間に応じた間隔で状態を確認する。状態に変化がない間は、重複する状態確認や待機呼び出し、同じ状況についての再推論、定型的な進捗報告を省く。
+
+検証コマンドの終了コード、出力、失敗の証拠は既存のプロセスセッションから回収し、台帳に記録する。独立監査と最終全体検証は、掲載Skillの手順に従って結果を回収し、終了条件を確認する。
 
 ---
 
@@ -1897,12 +1933,15 @@ Markdownによって実行手順を定義し、LLMにその手順を守らせる
 - 監査指摘の誤検知率
 - 修正ループ回数
 - 中間の部分検証、中間の全体検証、最終全体検証の実行回数
-- 検証やエージェントのセッションごとの手動の待機確認回数
+- サブエージェント専用の待機ツールの呼び出し回数
+- 検証やエージェントのセッションごとの手動の状態確認回数
 - トークン消費量
 - 実行時間
 - 人間の介入回数
 
-検証方式を比較するときは、タスクと必須の品質チェックを揃える。例の台帳では、従来どおり各単位で全体検証を行うと5回になる。段階的な検証では部分検証4回、中間の全体検証1回、最終全体検証1回となり、全体検証は5回から2回になる。コミットごとの必須条件や影響範囲の不確かさによって回数は増える。完了通知が届くセッションでは、手動の状態確認は0回で済む。通知もセッションでの待機も利用できない場合は、実際の確認回数を数える。実行時間とトークンの削減量は実測できた場合に限って報告する。
+ワークフローの効率を比較するときは、タスク、独立監査の条件、必須の検証項目を揃える。例の台帳では、従来どおり各単位で全体検証を行うと5回になる。段階的な検証では部分検証4回、中間の全体検証1回、最終全体検証1回となり、全体検証は5回から2回になる。コミットごとの必須条件や影響範囲の不確かさによって回数は増える。
+
+専用の待機ツールを呼び出した回数と、ツールによる待機や通知で結果を受け取れず手動で状態を確認した回数を、それぞれ記録する。待機の呼び出し回数、手動の状態確認回数、所要時間、トークン消費量の削減は、実測できた範囲で報告する。
 
 Repair Plannerを独立させた場合に、追加の推論コストに見合う品質改善が得られるかも測る。
 
