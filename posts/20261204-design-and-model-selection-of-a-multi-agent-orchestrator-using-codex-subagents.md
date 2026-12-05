@@ -39,13 +39,12 @@ Orchestratorを親スレッドとし、残りの3つをCodexのSubagentとして
 
 ### 処理フロー
 
-1. Orchestratorが呼び出し元のGitの状態を記録し、ローカルコミットの許可を確認する。実装前に、タスクで使用する作業ツリーの開始時点のコミットを `BASE_SHA` として記録する。
-2. Implementerが初回実装と回帰テストの変更を終え、ファイルの編集を止めて、対象差分とともに `READY_FOR_VALIDATION` を返す。
-3. Orchestratorがコミットの許可と対象差分を確認し、通常のGitフックを有効にしたままコミットする。台帳に `PENDING` を記録した後、そのコミットに対して必須の品質検証を実行し、結果を記録する。コミットを省略する場合は、Implementerが作業を終えた時点の作業ツリーに対して同じ検証を実行する。
-4. 必須チェックが失敗した場合は、そのコミットを履歴に残し、失敗を台帳に記録する。修正できる場合は既存の試行上限の範囲でImplementerに差し戻し、同じ引き渡し、コミット、検証の手順を繰り返す。必須チェックの合格後に、新しいAuditorが累積差分を監査する。初回監査と再監査のたびに、Orchestratorは元のユーザー要件に基づく一連の作業の対象機能、期待される挙動、受け入れ基準を、累積差分および検証結果とともに渡す。
-5. 指摘があればRepair Plannerがトリアージする。Orchestratorは完了条件を確認し、追加の修正が必要な場合は実行順を含む修正計画を受け取る。
-6. Implementerは承認済みの修正単位を1件ずつ実装し、その都度、対象差分とともに `READY_FOR_VALIDATION` を返す。Orchestratorは修正単位ごとにコミットと検証の手順を繰り返してから、次の単位を割り当てる。
-7. 一連の修正の実装と検証がすべて終わった時点で、新しいAuditorが累積差分をまとめて1回監査する。完了条件をすべて満たせば `COMPLETE`、解消できない障害や続行できない上限があれば `BLOCKED` とする。
+1. OrchestratorがGitの状態とコミットの許可を確認し、開始時点の `BASE_SHA` を固定する。プロジェクトが定める中間検証、最終検証、コミットごとの必須チェックを調べる。
+2. Implementerが回帰テストを含む論理的な変更を1件実装して編集を止め、差分と影響範囲の根拠を添えて `READY_FOR_VALIDATION` を返す。
+3. Orchestratorが差分を確認し、必須のコミット前チェックを実行する。許可に基づいて通常のGitフックを有効にしたままコミットし、台帳に `PENDING` を記録する。影響範囲を算出し直し、対象コミットを中間検証する。コミットを省略する場合は引き渡し時点の作業ツリーを検証する。安全に絞り込めない場合やプロジェクトの指定がある場合は全体検証に切り替える。失敗の証拠を保持し、修正可能なら上限内でImplementerに差し戻す。
+4. 中間検証に合格したら、親の会話履歴を引き継がない新しいAuditorに、元の要件、`BASE_SHA` からの累積差分、検証範囲と選定根拠、結果、未実行項目を渡す。Auditorは影響を受ける挙動を監査し、検証の不足や中間段階で全体検証が必要かどうかも報告する。
+5. Repair Plannerが指摘と検証の不足をトリアージする。Orchestratorは必要に応じて全体検証に切り替え、必須の修正について順序付きの計画を受け取る。承認済みの修正単位ごとに影響分析と中間検証をやり直し、一連の修正がすべて合格した後に、新しいAuditorへ累積差分を渡す。
+6. 完了候補に進んだら、Orchestratorは成果物の確定コミットを固定し、プロジェクトが最終段階で要求するすべてのチェックを実行する。同じSHAの有効な独立監査を利用し、必要なら上限内で新たに監査する。全条件を満たし、最終監査、最終全体検証の合格、成果物の `HEAD` が一致したときに `COMPLETE` とする。最終検証の失敗や成果物の変更があれば修正や再検証を経て証拠を取り直す。解消不能な障害や上限があれば `BLOCKED` とする。
 
 この構成は、生成と評価を分離するEvaluator-Optimizer Pattern（評価・最適化パターン）を拡張したものである。
 
@@ -88,8 +87,8 @@ Orchestratorはシステム全体の進行管理を担当する。
 - Subagentの起動
 - エージェント間の情報伝達
 - 監査回数の管理
-- 品質検証結果の確認
-- 対象差分の確認と、許可に基づく品質検証前のステージングとコミット
+- 中間検証の選定と最終全体検証の確認
+- 対象差分の確認、コミット前チェックの順守、許可に基づくステージングとコミット
 - 終了条件の確認
 - ユーザーへの結果報告
 
@@ -134,7 +133,7 @@ Auditorは検証済みの状態を対象に、タスク全体の累積差分を�
 - 並行処理の競合状態
 - セキュリティ上の問題
 - 影響を受ける既存機能の回帰
-- テストの妥当性
+- テストの妥当性、チェックの選定根拠、網羅できていない範囲
 - 不要な変更
 - エラーハンドリング
 
@@ -284,11 +283,14 @@ Prioritize correct, secure, simple, and maintainable code.
 
 ## Prepare for Validation
 
-The orchestrator runs the required workflow checks after the
-commit or, when commits are omitted, on the completed working tree.
-Report any checks you ran during implementation as preliminary
-evidence. Include their commands, exit codes, and known limitations.
-Never weaken, remove, bypass, or fabricate tests.
+The orchestrator owns intermediate and final verification and any
+required pre-commit checks. Report changed files and symbols, callers,
+dependencies, shared paths, suggested checks, and selection evidence.
+For bug fixes, capture the failure before the fix and the passing
+result after it whenever possible. Report preliminary commands,
+target states, exit codes, and known gaps.
+Never hide failures through test deletion, weaker assertions,
+suppression, or retries without a documented basis.
 
 ## Remediate
 
@@ -335,7 +337,9 @@ STATUS: READY_FOR_VALIDATION | BLOCKED
 - Changed files and decisions
 - Acceptance criteria coverage
 - Regression tests added or updated
-- Preliminary checks, exit codes, and known failures, if any
+- Impact evidence and suggested checks
+- Preliminary checks, target states, exit codes, and known gaps or failures
+- Before-and-after evidence for fixes or the reason it could not be obtained
 - Remaining risks, uncertainties, and blockers
 
 Distinguish verified facts from assumptions.
@@ -391,6 +395,8 @@ Evaluate:
 - Resource and memory leaks
 - Compatibility and regressions
 - Test coverage and test validity
+- The verification selection rationale, including indirect impact and
+  uncovered exceptional paths, boundary values, and races
 - Unnecessary complexity
 - Maintainability
 
@@ -470,7 +476,11 @@ All actionable findings and material suspected issues,
 ordered by priority.
 
 VALIDATION_ASSESSMENT:
-Adequacy of checks and regression tests.
+Identify the assessed execution scope and target state. Explain whether
+the selection rationale and results cover the change and its dependents.
+List material gaps and checks left unrun. State whether intermediate
+verification must switch to full and why. Report any new evidence that
+would invalidate the review.
 
 SUMMARY:
 - P0/P1/P2/P3 counts
@@ -528,6 +538,11 @@ For each finding, independently evaluate:
 - Fix cost and regression risk
 - Residual risk
 
+Triage verification gaps under the same priority and disposition
+policy. Evaluate the audit's assessment of check selection and request
+full intermediate verification when narrower evidence cannot support
+the decision. Provide the rationale and any missing evidence.
+
 Do not blindly accept or reject audit findings.
 
 ## Priority Policy
@@ -550,8 +565,8 @@ Never defer acceptance violations or unacceptable risks.
 Never downgrade a real issue merely to permit completion.
 
 If only minor findings with justified deferrals remain, report
-NO_REPAIR_REQUIRED. The Orchestrator marks the round COMPLETE
-once all other completion conditions are met.
+NO_REPAIR_REQUIRED. The Orchestrator evaluates the candidate and
+requires final full verification on the definitive commit.
 
 ## Dispositions
 
@@ -588,7 +603,7 @@ that still need verification, subject to the investigation limit.
 ## Repair Planning
 
 Allow up to four repair attempts per root cause. Include corrections
-for validation failures before auditing in the same count.
+for intermediate or final verification failures in the same count.
 Before proposing a repair, check that the ledger shows fewer than
 four attempts for the cause and that the follow-up audit fits within
 the task limit of five independent audits, including the initial audit.
@@ -622,7 +637,7 @@ For each repair unit, specify:
 - Target files and symbols
 - Required changes
 - Required regression tests
-- Validation requirements
+- Intermediate verification requirements, impact, and full-scope triggers
 - Dependencies on other repair units
 - Suggested commit message
 
@@ -638,7 +653,8 @@ intermediate state. Give unrelated fixes separate units.
 - Do not invoke the orchestration workflow.
 - Do not weaken acceptance criteria.
 - Do not declare overall task completion.
-- Do not recommend hiding or suppressing failures.
+- Do not recommend hiding failures by deleting tests, weakening
+  assertions, suppressing evidence, or retrying without a documented basis.
 
 ## Report
 
@@ -665,6 +681,7 @@ SUMMARY:
 - P2/P3 dispositions
 - Acceptance violations
 - Unacceptable residual risks
+- Verification gaps, full verification requests, and rationale
 - Required user decisions
 - Finding IDs and reasons that require another round, for the ledger
 
@@ -675,7 +692,7 @@ REPAIR_REQUIRED | NO_REPAIR_REQUIRED | BLOCKED
 
 #### 修正単位の例
 
-リフレッシュトークンのローテーション機能に対する初回監査では、Repair Plannerは次のような修正単位を提示できる。指摘ID、ファイル名、コミットメッセージは例示であり、同じ根本原因を持つF001とF003を1つの修正単位にまとめている。
+リフレッシュトークンのローテーション機能に対する初回監査では、Repair Plannerは次のような修正単位を提示できる。指摘ID、ファイル名、コミットメッセージは例示であり、同じ根本原因を持つF001とF003を1つの修正単位にまとめている。記載したテストは検証範囲を選ぶための材料であり、Orchestratorが修正単位ごとに影響を算出し直す。
 
 ```yaml
 repair_units:
@@ -752,10 +769,12 @@ The orchestrator is the sole owner of Git staging and commits.
 When local commits are authorized:
 
 - Commit the initial implementation and each logical repair unit separately.
-- Commit after READY_FOR_VALIDATION and diff inspection, then validate the commit.
+- After READY_FOR_VALIDATION, inspect the diff and run any project-required
+  pre-commit checks. Commit with normal hooks, then verify the commit in Step 4.
 - Include relevant regression tests in the same commit as the change.
 - Use the project's commit message conventions.
-- Record each commit hash with validation PENDING, then record the actual results.
+- Record each commit hash with intermediate verification PENDING, then record
+  the execution scope and results.
 - Preserve all commits, including those that fail validation.
 
 Never:
@@ -766,8 +785,9 @@ Never:
 - Force push.
 - Push or deploy without separate authorization.
 
-Only a state that passes required validation can proceed to
-independent review. The completion criteria govern final acceptance.
+Independent review requires an intermediate pass. Completion
+requires independent review and final full verification of the
+same definitive commit.
 
 # Agent Lifecycle
 
@@ -787,7 +807,8 @@ Auditor:
 - For every audit, provide the full task's target features,
   expected behavior, and acceptance criteria derived from the
   original user request. Include the cumulative task diff,
-  exact code state, and factual validation evidence.
+  exact code state, and verification scope, selection rationale,
+  results, and checks left unrun.
 - Do not provide implementation justifications,
   self-assessments, previous audit conclusions,
   or repair planner decisions before the independent
@@ -803,7 +824,17 @@ If a persistent subagent becomes unavailable,
 recreate it with the necessary task state.
 
 Do not allow concurrent source-code modifications.
-Wait for implementation and required validation to finish before auditing.
+Wait for editing to stop and intermediate verification to pass
+before auditing. Step 9 governs overlap with final full verification.
+
+## Waiting for Agents and Checks
+
+For long-running work, use completion notifications when available
+or wait on the existing agent or process session. If neither is
+available, check at intervals aligned with the timeout and expected
+progress reports. Keep ownership until you collect the agent result
+or command exit code, output, and failures, including timeouts.
+Record the outcome in the ledger.
 
 # Workflow Limits
 
@@ -811,7 +842,8 @@ MAX_REVIEW_CYCLES: 5
 MAX_SAME_FINDING_REPAIR_ATTEMPTS: 4
 MAX_SAME_FINDING_INVESTIGATIONS: 2
 
-The review limit applies to the whole task, including the initial audit.
+The review limit applies to the whole task, including initial,
+repeat, and newly required final audits.
 Count repair attempts by root cause, including corrections for
 validation failures before auditing. If a failure has no finding ID,
 track its cause and carry the count forward if an audit later identifies
@@ -833,7 +865,16 @@ Identify:
 - Acceptance criteria
 - Scope and constraints
 - Project instructions
-- Required executable checks
+
+## Discover Verification Methods
+
+Read AGENTS.md, developer documentation, CI workflows, test and
+build configuration, and the actual command definitions. Inventory
+the project's intermediate and final checks and the checks
+required for every commit, including pre-commit checks and hooks.
+Identify project-supported impact analysis and selectors, their
+coverage, and the full verification commands and prerequisites.
+Use only defined commands. Step 4 selects the scope for each unit.
 
 ## Initialize Git State
 
@@ -859,9 +900,10 @@ Preserve existing user changes in both checkouts. Do not commit,
 stash, overwrite, or discard those changes. If task changes cannot
 be safely isolated, report BLOCKED.
 
-If local commits are neither authorized nor required, skip Step 3
-and validate the completed working tree in Step 4. If commits
-are required and unavailable, report BLOCKED.
+If local commits are omitted under the user and project policy,
+skip Step 3 and verify the working tree in Step 4. If commits are
+required and unavailable, report BLOCKED. Step 9 still requires a
+definitive commit that represents the final artifact.
 
 ## Task Ledger
 
@@ -869,10 +911,16 @@ Maintain a concise task ledger containing:
 - Current iteration
 - Current code state
 - Invoking and selected checkout state, including the selected path and branch
-- BASE_SHA, current HEAD, and final reviewed SHA when applicable
-- Commit entries and validation status (PENDING, PASS, or FAIL)
+- BASE_SHA, current HEAD, final reviewed SHA, and final verification SHA
+- Commit entries and links to verification executions
 - Acceptance criteria status
-- Validation evidence
+- Verification executions with stage (intermediate or final), execution
+  scope (partial or full), and status (PENDING, PASS, or FAIL)
+- Per execution: target SHA or exact working-tree state, impact baseline
+  SHA or snapshot, changed and affected scope, selection rationale,
+  commands and exit codes, available counts and durations, checks left
+  unrun and reasons, and any switch to full verification and its reason
+- Audit scope assessments linked to the reviewed state and executions
 - Finding IDs, root causes, and dispositions with supporting evidence
 - Deferral reasons and residual risk for deferred findings
 - Investigation count and results per finding ID, including missing evidence if blocked
@@ -881,7 +929,9 @@ Maintain a concise task ledger containing:
 - Residual risks and blockers
 
 Preserve this ledger across context compaction
-as far as possible.
+as far as possible. Keep superseded results at their original
+revision. A historical PASS without a stage cannot satisfy
+the final verification requirement.
 
 # Step 2: Implement
 
@@ -892,7 +942,7 @@ Provide:
 - Acceptance criteria
 - Project scope and constraints
 - Selected checkout path, branch, and initial state
-- Required checks
+- Discovered checks and any mandatory pre-commit checks
 
 Assign the initial implementation and its regression tests as
 one logical change. Wait for READY_FOR_VALIDATION and collect
@@ -917,10 +967,14 @@ When local commits are authorized and the unit changed files:
 3. Stage only the intended changes and inspect the exact candidate.
    Preserve existing staged user changes and exclude them from the
    commit. If the commit cannot be safely isolated, report BLOCKED.
-4. Commit using the project's message convention with its standard
-   Git hooks enabled.
+4. Run project-required pre-commit checks on the intended candidate,
+   record their results against that snapshot, and resolve failures
+   before committing. Use Step 4's scope rules if the project requires
+   scope selection before committing. Commit with the project's message
+   convention and standard Git hooks enabled.
 5. Record the commit hash, parent hash, message, changed files,
-   addressed finding IDs, review cycle, and validation PENDING.
+   addressed finding IDs, review cycle, and intermediate verification
+   PENDING.
    Link a corrective commit to the failed commit when applicable.
 6. Verify the resulting commit and working tree. If a hook changes
    content, inspect the actual commit and confirm its scope before
@@ -931,42 +985,70 @@ If committing or verifying the result fails, retain any commit
 already created, investigate, and retry when safe. Report BLOCKED
 if the problem remains. Skip this step when there is nothing to commit.
 
-# Step 4: Validate
+# Step 4: Intermediate Verification
 
-Run the required tests, lint, type checks, builds, and project
-checks against the exact commit created in Step 3. If unrelated
-worktree changes affect the checks, use an isolated snapshot of
-that commit while preserving those changes.
+## Select Scope for Each Unit
 
-When commits are omitted, record and validate the working-tree
-state at the implementer's handoff, including relevant staged,
-unstaged, and untracked task changes. If commits are enabled but
-no change was needed, validate the current revision.
+Recalculate the impact of the initial implementation, each approved
+repair unit, and each correction. Compare the candidate with its
+recorded impact baseline, normally its parent commit or the
+pre-unit working-tree snapshot. Keep BASE_SHA fixed for cumulative
+review. Include earlier changes when assessing interactions and any
+gaps carried forward.
 
-Record the validated state, commands, results, exit codes, and
-reasons for any skipped checks. Update the ledger to PASS only
-when all required checks pass. Record a failing or unavailable
-required check as FAIL with its evidence. Distinguish pre-existing
-failures from new failures using evidence. An unavailable mandatory
-check is a blocker.
+Use the project's supported impact analysis first. Check that its
+recommendation covers the actual diff and indirect dependencies.
+When there is no project mechanism, inspect changed files and
+symbols, callers, dependents, integrations, and the existing tests.
+Use reliable impact evidence when narrowing checks for shared files.
+Check ripple effects for changes to authentication, persistence,
+communication, shared state, dependencies, and build or test
+infrastructure.
 
-If a failure can be fixed within the existing attempt limits,
-record the correction as a repair attempt for the same cause and
-send the failing check and evidence to the implementer for a
-correction to the same unit. Wait for READY_FOR_VALIDATION and
-the new diff. Retain the failed commit and its results, run Step 3
-to add the corrective commit when authorized, then validate the
-new state in Step 4. When commits are omitted, validate the new
-working-tree state at the next handoff. Report BLOCKED if a
-required check cannot pass within the limits.
+Select relevant type checks, static analysis, new or modified tests,
+affected regression tests, and provided smoke tests. If tests are
+function-specific, include the changed functions and their affected
+dependents. Always include checks mandated for each unit or commit
+at the point the project requires them.
 
-Only advance to the next unit or independent review after the
-required checks pass.
+Switch to full verification if impact cannot be determined reliably,
+effects are unexplained, the Auditor or triage requests it, or the
+project specifies it. Use full verification when the project only
+provides full checks. Commands such as verify:partial and verify:full
+are examples and apply only when the project defines them. Record a
+full run here with stage intermediate and execution scope full.
+
+## Execute and Record
+
+Run the selected checks on the exact commit or, if commits are
+omitted, the handoff snapshot including task-owned staged, unstaged,
+and untracked changes. If unrelated changes affect committed checks,
+use an authorized isolated snapshot of the commit. If no change was
+needed, verify the current revision.
+
+For a bug fix, pair evidence of the failure before the fix with the
+passing result after the fix whenever possible. Use the same
+reproduction or regression test and record both target states and
+results. Record the reason when a pair cannot be obtained.
+
+Use the execution fields from Step 1. If extra evidence is needed
+for a new or changed scope, append an execution for that scope.
+Mark PASS only after every check required for the execution passes. Record failed or unavailable
+required checks as FAIL with evidence. Record why checks were left
+unrun, including deliberate narrowing. Use evidence to identify
+pre-existing failures.
+
+Keep failed commits and results. If the failure can be corrected,
+count an attempt for that root cause and repeat Steps 2–4 for the
+same unit, reusing the Implementer and skipping Step 3 only when
+applicable. Report BLOCKED when a mandatory check cannot pass
+within the limits. Advance to the next unit or to independent
+review only after intermediate verification passes.
 
 # Step 5: Independent Review
 
-Confirm that each unit passed the required checks after any
-corrections. Identify the exact validated review state before
+Confirm that each unit passed intermediate verification after any
+corrections. Identify the exact verified review state before
 spawning the auditor.
 If MAX_REVIEW_CYCLES audits have already been run, report BLOCKED
 when another audit is required. Otherwise, increment the review
@@ -1015,7 +1097,12 @@ Provide:
 - Acceptance criteria and relevant scope constraints
 - Selected worktree path, branch, initial state, and BASE_SHA
 - Exact validated state and full cumulative task diff
-- Factual validation commands and results for that state
+- Intermediate verification scope, impact baseline and selection rationale,
+  commands and results, and checks left unrun with reasons
+- Final verification evidence for the same state when already available
+
+The rationale describes check selection and coverage. Keep the input
+factual and independent of implementation advocacy.
 
 Do not provide:
 - Implementer's conversation history
@@ -1038,6 +1125,9 @@ Collect and record:
 - History inheritance mode used
 - Reviewed code state
 - Review scope
+- Verification scope assessment, including the selection rationale,
+  gaps in exceptional paths, boundary values, and races, and whether
+  full intermediate verification is required before proceeding
 - Verdict
 - Findings
 - Acceptance violations
@@ -1056,14 +1146,16 @@ determine whether a finding belongs in the task. Exclude unrelated
 pre-existing bugs from investigation, repair plans, and reasons
 to start a re-audit.
 
-When findings exist, delegate triage
-to the repair_planner.
+When findings or verification gaps exist, delegate triage
+to the repair_planner. Apply the existing priority and disposition
+policy to verification findings. Include the Auditor's assessment
+of the selected checks and any request for full verification.
 
 Provide:
 - Target features, expected behavior, scope, and acceptance criteria
 - Current code state
 - Audit findings and their connection to the task
-- Validation evidence
+- Verification evidence and audit scope assessment
 - Review cycles used
 - Previous repair attempts
 - Finding ledger
@@ -1119,29 +1211,25 @@ obtained, record the missing evidence and mark the finding BLOCKED.
 
 # Step 7: Evaluate
 
-Evaluate completion against the explicit
-Completion Criteria below.
-
-If all criteria are satisfied, including when only minor findings
-with documented deferrals remain:
-- Proceed to Final Report with COMPLETE.
-
-If a finding is BLOCKED or a mandatory condition cannot be satisfied:
-- Proceed to Final Report with BLOCKED.
-
-If targeted investigation is pending:
-- Run it within the per-finding limit and record the outcome.
-- Return to Triage with the evidence. An unchanged code state
-  with valid review and validation evidence needs no new audit.
-
-If actionable in-scope issues require fixes:
-- Confirm the repair limits allow the fixes and the review limit
-  allows a fresh audit afterward. Report BLOCKED if either limit
-  prevents required work.
-- Record the finding IDs and reasons that require the next review
-  cycle in the ledger.
-- Obtain an ordered plan of approved repair units from the
-  repair_planner, then proceed to Remediate.
+- If a finding is BLOCKED or a mandatory condition cannot be met,
+  report BLOCKED.
+- If targeted investigation is pending, run it within the limit and
+  return to Step 6 with evidence. Reuse a still-valid audit of the
+  unchanged state.
+- If the Auditor or triage calls for full intermediate verification,
+  record the reason and target. If the request is about the result of
+  a mandatory fix, apply it in Step 4 for that repair unit. Otherwise,
+  run full checks in Step 4 on the current state. After they pass, send
+  the new evidence to Step 6 if the audit remains valid, or to a fresh
+  Auditor in Step 5 if the evidence invalidates the review. Record
+  when the request is satisfied.
+- If mandatory fixes remain, confirm room for the repairs and a
+  fresh audit within the limits. Record finding IDs and reasons for
+  re-audit, obtain the ordered repair plan, then proceed to Step 8.
+- If acceptance criteria and the disposition policy are satisfied
+  and no mandatory fixes or investigations remain, proceed to Step 9.
+  This is a completion candidate, including when justified minor
+  deferrals remain.
 
 # Step 8: Remediate
 
@@ -1162,7 +1250,7 @@ For each repair unit:
 2. Wait for READY_FOR_VALIDATION and collect the unit's diff,
    including regression tests.
 3. Execute Step 3: Commit when enabled.
-4. Execute Step 4: Validate. Finish any corrective attempts for
+4. Execute Step 4: Intermediate Verification. Finish any corrections for
    this unit before moving on.
 5. Record the changes, addressed finding IDs, repair attempts,
    verification evidence, remaining issues, and commit hashes
@@ -1174,68 +1262,74 @@ validated, return to Step 5 for one independent review of the
 cumulative task diff. With commits enabled, review BASE_SHA
 through the validated HEAD.
 
-Any modification affecting reviewed behavior invalidates the
-corresponding review and validation evidence. Critically review
-the final diff after the last modification.
+Keep old evidence in the ledger. A change to the candidate requires
+new intermediate verification and a fresh independent audit before
+that candidate can complete. Report BLOCKED when a required repair
+is infeasible or attempts yield no meaningful progress.
 
-Preserve workflow limits. Report BLOCKED if repeated attempts
-produce no meaningful progress or required repair is infeasible.
+# Step 9: Final Full Verification
+
+Pin the definitive artifact commit and check it against HEAD in the
+selected worktree and branch. Account for staged, unstaged, and
+untracked artifact changes. If those changes remain and a definitive
+commit cannot be prepared under the applicable Git policy, report
+BLOCKED. Existing unrelated user changes must be preserved and
+excluded from the evidence.
+
+Use a valid independent audit of the same commit when available.
+Otherwise use or obtain an intermediate pass for that commit in
+Step 4, then run Steps 5–6 within the audit limit. If a new final
+audit is needed, run it before final full verification by default.
+They may run in parallel only after intermediate verification passes,
+with the same pinned commit and no conflicts over the work area,
+generated artifacts, or shared resources. Collect both results
+and finish triage. Return to Step 7 if the audit or triage identifies
+more required work. Apply the Completion Criteria once that work
+is resolved.
+
+Lift the intermediate narrowing. Run all project-required tests,
+type checks, static analysis, builds, and other final checks on that
+commit. Record a separate execution with stage final and scope full,
+even if Step 4 ran the full checks. Record missing, unimplemented,
+failed, or unavailable mandatory checks and their evidence.
+
+If a mandatory check fails, preserve the evidence and determine
+the cause. Route fixable issues through triage and approved repair
+units within the workflow limits. Recalculate impact, re-audit the
+cumulative diff, and run final full verification on the fixed
+commit. If HEAD or the artifact changes, retain the old records
+and return to intermediate verification, independent audit, and
+final full verification for the new definitive commit. Report BLOCKED when required checks, repairs,
+or an independent audit cannot be completed within the limits.
 
 # Completion Criteria
 
-Declare COMPLETE only when ALL conditions hold:
+Recheck the selected branch, HEAD, and artifact changes after the
+audit and full verification finish. Declare COMPLETE only in Step 9,
+when ALL conditions hold:
 
 1. Features and acceptance criteria are satisfied.
+2. No verified actionable in-scope P0/P1, acceptance violation,
+   unacceptable risk, or required in-scope regression fix remains.
+3. Each P2/P3 is resolved, deferred, or rejected with supporting
+   evidence. Every deferral has an acceptable residual risk.
+4. Fixes have verification evidence and no material unresolved
+   uncertainty prevents safe acceptance.
+5. A valid final audit of the definitive commit covers the
+   cumulative diff and affected behavior after the last artifact
+   change. A fresh Auditor with parent history inheritance disabled
+   conducted it, and triage resolved all mandatory audit findings.
+6. Mandatory verification is implemented and has passed, including
+   a recorded stage final, scope full, status PASS execution.
+7. The final reviewed SHA, final full verification target SHA, and
+   artifact HEAD in the selected worktree and branch are identical.
+8. All intended changes are committed and recorded. No artifact
+   changes remain staged, unstaged, or untracked. Existing user
+   changes are preserved.
 
-2. No verified, actionable, in-scope P0/P1 remains.
-
-3. Every P2/P3 is resolved, deferred, or rejected
-   with justification and acceptable residual risk.
-
-4. Mandatory executable checks pass.
-
-5. Fixes are verified with evidence.
-
-6. The final diff has been independently and
-   critically reviewed after the last modification
-   by a fresh auditor spawned with parent
-   conversation history inheritance disabled.
-
-7. No known actionable regression or required
-   in-scope remediation remains.
-
-8. No material unresolved uncertainty prevents
-   safe acceptance.
-
-9. Review and validation evidence correspond to
-   the current code state.
-
-When local commits are enabled, also require:
-
-10. All intended implementation and repair changes are committed.
-
-11. The final reviewed commit hash equals HEAD in the selected worktree and branch.
-
-12. Validation evidence corresponds to the final committed state.
-
-13. No task-owned staged, unstaged, or untracked changes remain.
-
-14. All commits are recorded in the task ledger.
-
-15. Existing user changes are preserved.
-
-Passing tests alone cannot prove defect-free code.
-
-An auditor PASS alone is insufficient.
-A repair planner recommendation alone is insufficient.
-An implementer success report alone is insufficient.
-
-Otherwise declare BLOCKED for unmet mandatory
-conditions, including unresolved defects,
-dependencies, missing information, unavailable
-required checks, or exhausted workflow limits.
-
-Never claim unverified completion.
+Intermediate passes, including full runs, and audit verdicts are
+inputs to this decision. If a mandatory condition remains unmet
+after authorized remedies within the limits, declare BLOCKED.
 
 # Iteration Reports
 
@@ -1269,17 +1363,15 @@ COMPLETE | BLOCKED
 - Important decisions
 
 ## Validation
-- Tests
-- Lint
-- Type checks
-- Builds
-- Project-specific checks
-- Skipped checks and reasons
+- Intermediate and final execution scopes and target states
+- Checks run, exit codes, counts and durations when available
+- Checks left unrun and reasons, including any switch to full
+- Final full verification status and target SHA
 
 ## Independent Review
 - Review cycles
 - Final reviewed code state
-- Review scope and limitations
+- Review scope, verification scope assessment, gaps, and limitations
 - Findings and dispositions
 
 ## Commit History
@@ -1310,7 +1402,8 @@ COMPLETE | BLOCKED
 - Respect project-specific instructions.
 - Preserve existing user changes.
 - Never fabricate evidence or agent execution.
-- Never weaken tests or suppress genuine failures.
+- Never hide failures by deleting tests, relaxing assertions,
+  suppressing evidence, or retrying without a documented basis.
 - Never bypass independent review.
 - Never modify code directly as the orchestrator.
 - Never treat agent consensus as proof of correctness.
@@ -1324,14 +1417,26 @@ COMPLETE | BLOCKED
 
 #### タスク台帳の例
 
-台帳では各コミットを検証結果と対応する指摘に関連付ける。新しいコミットの検証状態は `PENDING` から始まる。たとえば、サイクル1で有効期限切れの処理を修正したコミットの直後は、台帳に次のように記録する。
+台帳では各コミットを指摘と検証の実行記録に関連付ける。新しいコミットの検証状態は `PENDING` から始まる。以下はStep 4で有効期限の修正に対する検証範囲を選定し、チェックを実行する前の記録である。
 
 ```yaml
 sha: c13d592
 validation: PENDING
+verification:
+  - id: V03
+    target_sha: c13d592
+    impact_baseline_sha: b72a103
+    stage: intermediate
+    scope: partial
+    changed: [expiration predicate, expiration tests]
+    impact: [refresh validation, session renewal]
+    rationale: The refresh validator and its renewal caller share the auth suite
+    status: PENDING
 ```
 
-チェック実行後は `PASS` または `FAIL` と結果を記録する。以下の例では、サイクル0は初回監査の前を指す。サイクル1では2件の修正単位のうち2件目が検証に失敗し、そのコミットを履歴に残したうえで追加の修正コミットを作成している。次の監査後にサイクル2へ進む。最終監査の判定は監査対象のリビジョンとともに記録する。
+コミットごとの `validation` は中間検証の要約である。実行記録には段階と範囲、および `PASS` または `FAIL` を記載する。段階を記録していない過去の `PASS` から最終検証の合格を推定することはできない。この例では、プロジェクトが認証と影響を受けるセッション更新の呼び出し元を調べる `verify:partial` と、テスト、型チェック、静的解析、ビルドを実行する `verify:full` を定義している。コマンド、件数、所要時間は例示である。
+
+サイクル0は初回監査の前を指す。サイクル1には2件の修正単位がある。V03は有効期限の境界値での失敗を、V04は同じテストの選定で追加修正コミットが合格したことを記録する。次の監査後にサイクル2へ進む。V05は中間段階のまま全体検証に切り替えた記録である。V06は別途実行した最終全体検証の合格を示し、`final_review` と成果物の `HEAD` と同じ `e82c041` を指す。
 
 ```yaml
 git:
@@ -1348,6 +1453,7 @@ commits:
     files: [auth/refresh, tests/auth/refresh]
     findings: []
     validation: PASS
+    verification: [V01]
 
   - sha: b72a103
     parent_sha: a91f240
@@ -1357,6 +1463,7 @@ commits:
     files: [auth/refresh, tests/auth/refresh]
     findings: [F001, F003]
     validation: PASS
+    verification: [V02]
 
   - sha: c13d592
     parent_sha: b72a103
@@ -1366,7 +1473,7 @@ commits:
     files: [auth/refresh, tests/auth/refresh]
     findings: [F002]
     validation: FAIL
-    validation_evidence: {check: auth test suite, exit_code: 1}
+    verification: [V03]
 
   - sha: d47b8a6
     parent_sha: c13d592
@@ -1377,7 +1484,7 @@ commits:
     files: [auth/refresh, tests/auth/refresh]
     findings: [F002]
     validation: PASS
-    validation_evidence: {check: auth test suite, exit_code: 0}
+    verification: [V04]
 
   - sha: e82c041
     parent_sha: d47b8a6
@@ -1387,10 +1494,145 @@ commits:
     files: [auth/refresh, tests/auth/refresh]
     findings: [F004]
     validation: PASS
+    verification: [V05, V06]
+
+verification:
+  - id: V01
+    target_sha: a91f240
+    impact_baseline_sha: a000001
+    stage: intermediate
+    scope: partial
+    changed: [token rotation, rotation tests]
+    impact: [refresh endpoint, session renewal]
+    rationale: Project impact analysis selects auth and its session renewal caller
+    commands:
+      - run: npm run verify:partial -- auth
+        exit_code: 0
+        tests: {passed: 42, failed: 0}
+        duration_seconds: 14
+    unrun: [Broader tests and build deferred to final verification]
+    status: PASS
+
+  - id: V02
+    target_sha: b72a103
+    impact_baseline_sha: a91f240
+    stage: intermediate
+    scope: partial
+    changed: [token invalidation, invalidation tests]
+    impact: [token store, refresh endpoint, session renewal]
+    rationale: Store dependents are enumerated by project impact analysis
+    commands:
+      - run: npm run verify:partial -- auth
+        exit_code: 0
+        tests: {passed: 43, failed: 0}
+        duration_seconds: 15
+    unrun: [Broader tests and build deferred to final verification]
+    status: PASS
+
+  - id: V03
+    target_sha: c13d592
+    impact_baseline_sha: b72a103
+    stage: intermediate
+    scope: partial
+    changed: [expiration predicate, expiration tests]
+    impact: [refresh validation, session renewal]
+    rationale: The refresh validator and its renewal caller share the auth suite
+    commands:
+      - run: npm run verify:partial -- auth
+        exit_code: 1
+        tests: {passed: 44, failed: 1}
+        duration_seconds: 16
+    failure: A token at the exact expiration boundary is accepted
+    unrun: [Broader tests and build deferred to final verification]
+    status: FAIL
+
+  - id: V04
+    target_sha: d47b8a6
+    impact_baseline_sha: c13d592
+    stage: intermediate
+    scope: partial
+    changed: [expiration boundary comparison]
+    impact: [refresh validation, session renewal]
+    rationale: The changed comparison has the same validator and caller coverage
+    reproduces_failure_at: V03
+    commands:
+      - run: npm run verify:partial -- auth
+        exit_code: 0
+        tests: {passed: 45, failed: 0}
+        duration_seconds: 16
+    unrun: [Broader tests and build deferred to final verification]
+    status: PASS
+
+  - id: V05
+    target_sha: e82c041
+    impact_baseline_sha: d47b8a6
+    stage: intermediate
+    scope: full
+    changed: [atomic token consumption, concurrency regression test]
+    impact: [token store, refresh endpoint, concurrent session renewal]
+    rationale: Triage requests full checks for concurrent use of shared persisted state
+    switch_reason: Impact analysis cannot bound indirect shared-store effects
+    commands:
+      - run: npm run verify:full
+        exit_code: 0
+        tests: {passed: 281, failed: 0}
+        duration_seconds: 93
+    unrun: []
+    status: PASS
+
+  - id: V06
+    target_sha: e82c041
+    impact_baseline_sha: a000001
+    stage: final
+    scope: full
+    changed: [rotation, invalidation, expiration, atomic consumption, regression tests]
+    impact: [all project-required checks]
+    rationale: Lift narrowing on the definitive artifact commit
+    commands:
+      - run: npm run verify:full
+        exit_code: 0
+        tests: {passed: 281, failed: 0}
+        duration_seconds: 91
+    unrun: []
+    status: PASS
+
+reviews:
+  - cycle: 1
+    base_sha: a000001
+    reviewed_sha: a91f240
+    verification: [V01]
+    scope_assessment: Auth selection is justified but invalidation and expiration coverage is insufficient
+    findings: [F001, F002, F003]
+    verdict: CHANGES_REQUIRED
+  - cycle: 2
+    base_sha: a000001
+    reviewed_sha: d47b8a6
+    verification: [V01, V02, V03, V04]
+    scope_assessment: Boundary failure verified by V03 and V04. Concurrent reuse remains uncovered.
+    full_intermediate_requested_for: F004 repair
+    findings: [F004]
+    verdict: CHANGES_REQUIRED
+
+finding_attempts:
+  F001: {repair_attempts: 1, investigations: 0, disposition: FIX, resolved_by: V02}
+  F002: {repair_attempts: 2, investigations: 0, disposition: FIX, resolved_by: V04}
+  F003: {same_root_cause_as: F001, disposition: FIX, resolved_by: V02}
+  F004: {repair_attempts: 1, investigations: 0, disposition: FIX, resolved_by: V05}
 
 final_review:
+  cycle: 3
+  base_sha: a000001
   reviewed_sha: e82c041
+  history_inheritance: none
+  verification: [V05]
+  scope_assessment: Full intermediate checks cover the shared store and the audit verifies boundary and concurrent behavior
+  full_intermediate_requested: false
   verdict: PASS
+
+completion:
+  head_sha: e82c041
+  final_verification: V06
+  status: COMPLETE
 ```
 
 ### 5.6. 使用方法
@@ -1405,15 +1647,18 @@ $verified-implement
 トークンを無効化して。有効期限切れのトークンは拒否し、
 同じトークンを使う同時リクエストは最大1件だけ成功させて。
 
-初回実装と各修正単位の実装が完了したら、その都度Gitの
-ローカルコミットを作成し、監査前にそのコミットに対して
-必須チェックを実行して。検証に失敗したコミットは履歴に残し、
-試行上限内で追加の修正コミットを作成して。
+初回実装と各修正単位の実装が完了したら、必須のコミット前
+チェックを済ませ、通常のGitフックを有効にしてローカル
+コミットを作成して。監査前に影響に応じて中間検証を行い、
+要求されている場合や影響範囲を特定できない場合は全体検証を
+実行して。検証に失敗したコミットは履歴に残し、上限内で
+追加修正をコミットして。完了前に最終全体検証を実行し、
+合格したSHAが最終監査とHEADに一致することを確かめて。
 
 squash、amend、pushは禁止。
 ```
 
-この呼び出しでは、ローカルコミットを明示的に許可している。プロジェクトの方針による許可も適用できる。Orchestratorは各Subagentを起動し、実装、コミット、検証、独立監査の進行を管理する。コミットを省略する場合は、呼び出し時に明示する。その場合は、Implementerの各引き渡し時点の作業ツリーをOrchestratorが検証する。
+この呼び出しでは、ローカルコミットを明示的に許可している。プロジェクトの方針による許可も適用できる。Orchestratorは各Subagentを起動し、実装、コミット、検証、独立監査の進行を管理する。コミットを省略する場合は、呼び出し時に明示する。その場合は、Implementerの各引き渡し時点の作業ツリーをOrchestratorが検証する。その状態が成果物として残り、確定コミットで特定できない場合は `BLOCKED` とする。
 
 長時間の継続実行が必要な場合は、CodexのGoal機能との併用も検討できる。
 
@@ -1438,7 +1683,7 @@ Implementerには、過去の実装内容、コードベースの理解、修正
 
 ### Auditorを毎回新規生成する理由
 
-新しいAuditorには毎回、元のユーザー要件から整理したタスク全体の対象機能、期待される挙動、受け入れ基準を渡す。累積差分と事実に基づく検証結果は、現在の検証済みの状態に対応させる。過去の監査結論や修正判断は監査前の入力から除外する。
+新しいAuditorには親の会話履歴を引き継がせず、毎回、元の要件を渡す。現在の状態に対応する累積差分、検証範囲と選定根拠、結果、未実行項目を添える。Auditorは選定根拠と網羅範囲も独立して評価する。過去の監査結論や修正判断は監査前の入力から除外する。
 
 これはCold ReviewやBlind Reviewに近い考え方である。
 
@@ -1450,6 +1695,8 @@ Repair Plannerには過去の指摘、却下理由、修正方針、修正失敗
 
 これにより、同じ修正方針を繰り返し提案する問題を抑制できる。
 
+エージェントの実行や検証に時間がかかる場合は、完了通知を使うか、既存のセッションで完了を待つ。どちらも利用できなければ、タイムアウトや進捗報告に合わせた間隔で確認する。Orchestratorはエージェントの結果、コマンドの終了コード、失敗の証拠を回収してから次に進む。
+
 ---
 
 ## 7. Orchestratorの軽量化
@@ -1457,38 +1704,31 @@ Repair Plannerには過去の指摘、却下理由、修正方針、修正失敗
 Orchestratorは明確な状態遷移に従う。以下はローカルコミットが許可されている場合の処理フローである。
 
 ```text
-INITIALIZE
-    ↓
-IMPLEMENT → READY_FOR_VALIDATION
-    ↓
-COMMIT (PENDING)
-    ↓
-QUALITY_GATE
-    ↓ PASS
-AUDIT ← 一連の修正後に戻る
-    ↓
-TRIAGE
-    ↓
-EVALUATE
-    ├── 完了条件を満たす → COMPLETE
-    ├── 障害や上限により必要な作業を実行できない → BLOCKED
-    ├── 追加調査が必要で、調査枠が残っている → INVESTIGATE → TRIAGE
-    └── 修正が必要で、上限内で実行できる → REPAIR_PLAN
-                          ↓
-                    修正単位ごとに実行
-                    REPAIR → READY_FOR_VALIDATION
-                          ↓
-                    COMMIT (PENDING) → QUALITY_GATE
-                          ↓ PASS
-                    最後の単位の検証が完了 → AUDIT
+INITIALIZE → IMPLEMENT → READY_FOR_VALIDATION
+    → 必須のコミット前チェック → COMMIT（PENDING、通常のGitフック）
+    → INTERMEDIATE_VERIFY（partialまたはfull）
+        ├── FAIL、上限内で修正可能 → 同じ単位を修正 → 再引き渡し・再検証
+        ├── FAIL、解消不能 → BLOCKED
+        ├── PASS、承認済みの単位が残る → 次の単位を修正 → 引き渡し・検証
+        └── PASS、最後の単位まで完了 → AUDIT（累積差分）→ TRIAGE → EVALUATE
 
-QUALITY_GATE（初回実装または修正単位）
-    ├── FAIL、上限内で対応可能 → 同じ単位を追加修正
-    │      → READY_FOR_VALIDATION → COMMIT (PENDING) → QUALITY_GATE
-    └── FAIL、上限内で必須チェックに合格できない → BLOCKED
+EVALUATE
+    ├── 障害や上限で続行不能 → BLOCKED
+    ├── 追加調査 → INVESTIGATE → TRIAGE
+    ├── 現在の状態で全体検証が必要 → INTERMEDIATE_VERIFY（full）
+    │   └── PASS → 監査が有効ならTRIAGE、再監査が必要ならAUDIT → TRIAGE
+    ├── 必須の修正が残る → REPAIR_PLAN → 次の単位を修正し、必要な範囲で検証
+    └── 完了候補 → 最終コミットを固定
+          ├── 成果物を確定コミットで特定できない → BLOCKED
+          └── FINAL_FULL_VERIFYと同じSHAの有効な独立監査
+                ├── 必須チェックに失敗 → TRIAGE → 修正して再検証、またはBLOCKED
+                ├── 成果物のSHAが変わる → INTERMEDIATE_VERIFY → AUDIT → 最終全体検証
+                ├── 上限内に必須の証拠が揃わない → BLOCKED
+                └── 最終全体検証PASS・有効な監査とトリアージ・成果物のHEADが一致
+                    かつ全完了条件を充足 → COMPLETE
 ```
 
-Orchestratorは修正単位ごとにコミットと検証を行い、必須チェックの合格後に次の単位を割り当てる。検証に失敗したコミットは履歴に残す。すべての単位が検証に合格した時点で、一連の修正をまとめて1回監査する。コミットを省略する場合は、初回や修正時の `COMMIT` を飛ばし、Implementerが変更を引き渡した時点の作業ツリーに対して `QUALITY_GATE` を実行する。解消できない障害があれば、どの段階でも `BLOCKED` とする。
+中間段階で全体検証を実行しても、段階は中間のまま記録する。コミットを省略する場合の中間検証は、引き渡し時点の作業ツリーを対象とする。最終段階では確定コミットが必要になる。同じSHAの有効な独立監査を再利用し、必要な場合は中間検証の合格後に新しい監査を行う。最終監査と最終全体検証を並行できるのは、同じSHAに固定し、作業領域、生成物、共有リソースの競合を避けられる場合に限る。最終検証が失敗した場合はトリアージに戻り、修正できる場合は修正後のSHAで中間検証、累積差分の監査、最終全体検証をやり直す。
 
 ### コミットの粒度
 
@@ -1539,12 +1779,12 @@ BASE ── Initial implementation ── Fix 1 ── HEAD (Fix 2)
 
 | タイミング | 利点 | 欠点 |
 |---|---|---|
-| **実装完了後、品質検証の前** | 変更ごとに検証対象のリビジョンを特定できる | 検証に失敗したリビジョンが履歴に残り、追加修正が必要になる場合がある |
+| **実装完了後、必須のコミット前チェックを済ませた後** | 変更ごとに検証対象のリビジョンを特定できる | 検証に失敗したリビジョンが履歴に残り、追加修正が必要になる場合がある |
 | 品質検証の合格後 | 事前チェックに合格した状態だけを記録できる | 検証結果が作成されたコミットに対応することを確認する必要がある |
 | 独立監査の合格後 | 監査済みの状態を記録できる | 途中の修正を追跡しにくい |
 | タスク完了時 | 履歴が簡潔になる | 個々の修正を追跡しにくい |
 
-この設計では、実装を終えた変更ごとに通常のGitフックを有効にしたままコミットし、そのコミットに対して必須チェックを実行する。プロジェクトの方針が専用の作業ブランチを認め、利用の許可を得ている場合は、最終監査が完了するまでそのブランチにコミットを置く。タスクの完了には、最終状態が必須の品質検証に合格し、独立監査とその他の完了条件を満たす必要がある。
+Orchestratorは必須のコミット前チェックを済ませ、通常のGitフックを有効にしてコミットした後、作成されたリビジョンを検証する。プロジェクトが専用ブランチの使用を認め、必要な許可を得ている場合は、最終全体検証までそのブランチで作業する。完了判定には、最終全体検証と監査のSHAが成果物の `HEAD` に一致することが必要になる。
 
 ---
 
@@ -1583,19 +1823,9 @@ Astra / xhigh
 
 ## 9. 品質検証と終了条件
 
-AuditorのPASSだけで実装完了と判断してはならない。
+各修正単位は中間検証の合格後に次の単位へ進め、最後の単位が合格すれば監査に進む。Auditorは累積差分と影響を受ける挙動に加え、チェックの選定根拠と例外系、境界値、競合などの検証の不足を確認する。トリアージで中間段階の全体検証を求めることもある。失敗の証拠を残し、原因を解消する。テストの削除、アサーションの緩和、根拠のない再試行で失敗を隠してはならない。
 
-以下のような客観的な品質検証を組み合わせる。
-
-- ビルド成功
-- 必須テスト成功
-- 型チェック成功
-- Lint成功
-- 重大な未解決指摘が存在しない
-- ユーザーの受け入れ基準を満たしている
-- 最新の検証済みの状態に対し、タスク全体の累積差分と影響を受ける既存の挙動の独立監査が完了している
-
-コミットを行う場合、最終監査のコミットハッシュは現在の `HEAD` と一致している必要がある。検証結果はそのコミットに対応し、台帳にはタスクの全コミットが記録されていることを確認する。また、既存のユーザー変更を保全し、タスクの変更が未コミットのまま残っていないことを確認する。
+完了には、受け入れ基準の充足、根拠のある指摘の処置、必須修正が有効であることの証拠が必要になる。最終全体検証では、プロジェクトが要求するテスト、型チェック、静的解析、ビルド、その他のチェックをすべて実行する。必須チェックが未実装、未実行、または失敗している場合は、許可された範囲で修正を進めるか `BLOCKED` とする。最終監査と、段階が `final`、範囲が `full`、結果が `PASS` の実行記録は、成果物の `HEAD` と同じSHAを指す必要がある。タスクの全コミットを台帳に記録し、成果物に未コミットの変更が残っていないことを確かめる。無関係な既存のユーザー変更は保全する。
 
 無限ループを防ぐため、独立監査、修正試行、追加調査の回数に上限を設ける。
 
@@ -1613,12 +1843,12 @@ AuditorのPASSだけで実装完了と判断してはならない。
 
 ### 修正ループの継続条件
 
-- **P2/P3の指摘。** 延期理由と残留リスクをタスク台帳に記録する。受け入れ基準への違反、今回の変更による具体的な回帰、または許容できないリスクを証拠で示せる場合に限り、`FIX` とする。延期理由が明確な軽微な指摘だけが残り、その他の完了条件をすべて満たしていれば、そのラウンドを `COMPLETE` とする。
-- **修正試行。** 監査前の検証失敗に対する修正も含め、同じ根本原因に対する試行を合算する。タスク全体の上限内で必要な監査を実施できる場合は、4回目の修正まで行える。5回目が必要になった場合は `BLOCKED` として停止する。
+- **P2/P3の指摘。** 延期理由と残留リスクをタスク台帳に記録する。受け入れ基準への違反、今回の変更による具体的な回帰、または許容できないリスクを証拠で示せる場合に限り、`FIX` とする。根拠のある延期を記録した軽微な指摘だけが残り、その他の候補条件を満たした場合は最終検証に進む。
+- **修正試行。** 中間検証や最終全体検証の失敗に対する修正も含め、同じ根本原因に対する試行を合算する。タスク全体の上限内で必要な監査を実施できる場合は、4回目の修正まで行える。5回目が必要になった場合は `BLOCKED` として停止する。
 - **追加調査。** `INVESTIGATE` とする前に、確認する事実と判定に必要な証拠を明示する。同じ懸念に対する追加調査は2回までとし、調査のたびに回数と結果を指摘IDごとに台帳に記録する。1回目の調査後も受け入れ判定に必要な証拠が不足しており、入手が見込める場合は、2回目の調査を行う。2回目の調査後も受け入れ可否に影響する不確実性が残る場合や、必要な証拠の入手が見込めない場合は、不足している証拠を記録し、その指摘を `BLOCKED` としてループを停止する。
 - **判定済みの指摘。** Repair Plannerは根本原因で過去の指摘と照合する。解決済みなど、すでに判定した指摘を再評価するのは、関連するコード変更、新しい失敗例、または前回の判定を覆す証拠がある場合に限る。その際は同じ指摘IDを使う。表現を変えただけの指摘には前回の判定を引き継ぐ。調査回数と修正回数も同じIDで引き継ぐ。
 
-対象機能や今回の変更に関係する修正のために次のラウンドが必要になった場合は、その理由と該当する指摘IDを台帳に記録する。ラウンドごとに新しいAuditorが独立監査を行い、最後の変更後の状態を検証する。追加調査後も現在の監査結果と検証結果が有効であれば、新たな証拠を使って同じラウンド内でトリアージを更新する。
+対象機能や今回の変更に関係する修正のために次のラウンドが必要になった場合は、その理由と該当する指摘IDを台帳に記録する。監査サイクルごとに新しいAuditorが独立監査を行う。最終検証後にSHAが変わった場合は、古い証拠を元のSHAに残し、新しいSHAで累積差分を再監査して最終全体検証をやり直す。追加調査で証拠だけが増え、現在の監査結果が有効であれば、同じラウンド内でトリアージを更新する。
 
 ---
 
@@ -1666,11 +1896,15 @@ Markdownによって実行手順を定義し、LLMにその手順を守らせる
 - 実装後の残存バグ数
 - 監査指摘の誤検知率
 - 修正ループ回数
+- 中間の部分検証、中間の全体検証、最終全体検証の実行回数
+- 検証やエージェントのセッションごとの手動の待機確認回数
 - トークン消費量
 - 実行時間
 - 人間の介入回数
 
-特に、Repair Plannerを独立させることで、追加の推論コストに見合う品質改善が得られるかを確認することが重要である。
+検証方式を比較するときは、タスクと必須の品質チェックを揃える。例の台帳では、従来どおり各単位で全体検証を行うと5回になる。段階的な検証では部分検証4回、中間の全体検証1回、最終全体検証1回となり、全体検証は5回から2回になる。コミットごとの必須条件や影響範囲の不確かさによって回数は増える。完了通知が届くセッションでは、手動の状態確認は0回で済む。通知もセッションでの待機も利用できない場合は、実際の確認回数を数える。実行時間とトークンの削減量は実測できた場合に限って報告する。
+
+Repair Plannerを独立させた場合に、追加の推論コストに見合う品質改善が得られるかも測る。
 
 ---
 
@@ -1704,7 +1938,7 @@ repair_planner:
 
 また、実装、監査、修正設計を分離することで、それぞれのエージェントが自身の責務に集中できる。
 
-この設計の本質は、エージェントの数を増やすことではなく、独立した検証と客観的な終了条件を開発プロセスに組み込むことにある。
+中間段階では影響に応じたチェックで結果を返し、最後に成果物の確定コミットを全体検証する。独立監査、最終全体検証の合格、成果物の `HEAD` が同じSHAを指すことで完了を判定できる。
 
 ---
 
@@ -1715,8 +1949,9 @@ repair_planner:
 | コミット担当 | Orchestrator |
 | コミットの単位 | 初回実装と各論理修正単位 |
 | 修正単位の設計 | Repair Planner |
-| コミットのタイミング | `READY_FOR_VALIDATION` を受け取って差分を確認した後、通常のGitフックを有効にして実行 |
-| 必須の品質検証 | コミット後に実行。省略時は実装完了時の作業ツリーに対して実行 |
+| コミットのタイミング | `READY_FOR_VALIDATION` 後に差分と必須のコミット前チェックを確認し、通常のGitフックを有効にして実行 |
+| 中間検証 | 単位ごとに影響を算出し、コミットまたは引き渡し時点の作業ツリーを検証。必須の場合や安全に絞れない場合は全体検証を実行 |
+| 最終全体検証 | 確定コミットを対象にすべての必須チェックを実行し、合格したSHAを監査のSHAおよび `HEAD` と照合 |
 | 検証失敗時 | 失敗したコミットを履歴に残し、試行上限内で追加修正をコミット |
 | 回帰テスト | 対応する変更と同じコミットに含める |
 | 独立監査の対象 | 検証済みの状態までのタスク全体の累積差分と、対象機能や今回の変更の影響を受ける既存コード |
